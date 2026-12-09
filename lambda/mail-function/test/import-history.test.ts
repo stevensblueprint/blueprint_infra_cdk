@@ -70,6 +70,20 @@ describe("historical import envelope", () => {
     expect(envelopeFromStoredMail({ key: "emails/m8", lastModified: at, raw }, "emails/", accepted)?.verdicts.dkim).toBe("PASS");
   });
 
+  it("reads auth results only at the start of each method, not inside a sender-chosen address", () => {
+    const raw = stored("for hello@sitblueprint.com")
+      .replace("spf=pass (spfCheck: domain of example.org designates 192.0.2.10 as permitted sender) smtp.mailfrom=pat@example.org", "spf=fail smtp.mailfrom=spf=pass.dmarc=pass@example.org")
+      .replace("dmarc=none", "dmarc=fail");
+    expect(envelopeFromStoredMail({ key: "emails/m9", lastModified: at, raw }, "emails/", accepted)?.verdicts).toMatchObject({ spf: "FAIL", dmarc: "FAIL" });
+  });
+
+  it("reads recipients from SES's own clause, not the sender-supplied from clause", () => {
+    const raw = stored("for design@sitblueprint.com").replace("Received: from mail.example.org", "Received: from x for hello@sitblueprint.com");
+    expect(envelopeFromStoredMail({ key: "emails/m10", lastModified: at, raw }, "emails/", accepted)).toBeUndefined();
+    const lookalike = stored("for hello@sitblueprint.com").replace("inbound-smtp.us-east-1.amazonaws.com", "inbound-smtp.us-east-1.amazonaws.com.example.org");
+    expect(envelopeFromStoredMail({ key: "emails/m11", lastModified: at, raw: lookalike }, "emails/", accepted)).toBeUndefined();
+  });
+
   it("unfolds folded header lines", () => {
     expect(headerLines("A: one\r\n two\r\nB: three\r\n\r\nbody")).toEqual(["A: one two", "B: three"]);
   });

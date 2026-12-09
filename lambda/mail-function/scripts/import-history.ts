@@ -43,7 +43,7 @@ function sesStatus(results: string[]): string | undefined {
 }
 
 /** SES's own inbound servers, which add the topmost Received headers when they accept a message. */
-const SES_RECEIVED = /\bby\s+inbound-smtp\.[a-z0-9-]+\.amazonaws\.com\b/i;
+const SES_RECEIVED = /\bby\s+inbound-smtp\.[a-z0-9-]+\.amazonaws\.com(?=[\s;]|$)/i;
 
 /**
  * The envelope for a message SES stored at `key`, or undefined when the key is not an SES message id or
@@ -65,8 +65,10 @@ export function envelopeFromStoredMail(
   // SES writes Return-Path, then its own Received header(s), then its verdict headers. Read only that
   // leading run of SES Received headers; anything lower was written by another server or the sender.
   for (const line of lines.slice(/^return-path:/i.test(lines[0] ?? "") ? 1 : 0)) {
-    if (!/^received:/i.test(line) || !SES_RECEIVED.test(line)) break;
-    const received = line.slice("received:".length);
+    const by = /^received:/i.test(line) ? SES_RECEIVED.exec(line) : null;
+    if (!by) break;
+    // Only the part SES wrote: from its "by" clause up to the date, not the sender-supplied "from" clause.
+    const received = line.slice(by.index).split(";")[0]!;
     for (const m of received.matchAll(/\bfor\s+<?([^\s<>;]+@[^\s<>;]+)>?/gi)) {
       const address = m[1]!.toLowerCase();
       if (accepted.has(address)) recipients.add(address);
@@ -74,7 +76,7 @@ export function envelopeFromStoredMail(
   }
   if (recipients.size === 0) return undefined;
   const ses = headerValues(lines, "Authentication-Results").find((v) => /^amazonses\.com\b/i.test(v)) ?? "";
-  const result = (k: string) => sesStatus([...ses.matchAll(new RegExp(`\\b${k}=(\\w+)`, "gi"))].map((m) => m[1]!));
+  const result = (k: string) => sesStatus([...ses.matchAll(new RegExp(`(?:^|;)\\s*${k}=(\\w+)`, "gi"))].map((m) => m[1]!));
   return {
     sesMessageId,
     recipients: [...recipients],
