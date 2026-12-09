@@ -1,0 +1,40 @@
+{
+  "name": "blueprint-mail-function",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit -p .",
+    "test": "vitest run",
+    "dev": "tsx src/local/dev-server.ts"
+  },
+  "dependencies": {
+    "@aws-lambda-powertools/logger": "2.37.0",
+    "@aws-sdk/client-cognito-identity-provider": "3.1185.0",
+    "@aws-sdk/client-dynamodb": "3.1185.0",
+    "@aws-sdk/client-s3": "3.1185.0",
+    "@aws-sdk/client-sesv2": "3.1185.0",
+    "@aws-sdk/client-sqs": "3.1185.0",
+    "@aws-sdk/lib-dynamodb": "3.1185.0",
+    "@aws-sdk/s3-presigned-post": "3.1185.0",
+    "@aws-sdk/s3-request-presigner": "3.1185.0",
+    "@smithy/node-http-handler": "4.14.2",
+    "mailparser": "3.15.2",
+    "nodemailer": "10.6.3",
+    "sanitize-html": "2.18.2",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/aws-lambda": "8.10.164",
+    "@types/mailparser": "3.9.0",
+    "@types/node": "24.19.4",
+    "@types/nodemailer": "8.0.2",
+    "@types/sanitize-html": "2.16.2",
+    "tsx": "4.23.15",
+    "typescript": "7.0.2",
+    "vitest": "5.1.2"
+  },
+  "overrides": {
+    "vite": "8.4.1"
+  }
+}

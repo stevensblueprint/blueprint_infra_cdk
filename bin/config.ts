@@ -1,5 +1,6 @@
 import { z } from "zod";
 import * as dotenv from "dotenv";
+import { parseMailEnv } from "./mail-config";
 
 dotenv.config();
 
@@ -208,4 +209,20 @@ const EnvSchema = z
     emailDiscordMappings: env.EMAIL_DISCORD_MAPPINGS,
   }));
 
-export const config = EnvSchema.parse(process.env);
+const baseConfig = EnvSchema.parse(process.env);
+
+const mail = parseMailEnv(process.env, {
+  domainName: baseConfig.domainName,
+  emailDiscordRecipients: baseConfig.emailDiscordMappings
+    ? Object.keys(baseConfig.emailDiscordMappings).map(
+        (local) => `${local}@${baseConfig.domainName}`,
+      )
+    : undefined,
+});
+if (!mail.ok) {
+  throw new Error(
+    `Invalid Blueprint Mail configuration:\n- ${mail.errors.join("\n- ")}`,
+  );
+}
+
+export const config = { ...baseConfig, mail: mail.value };
