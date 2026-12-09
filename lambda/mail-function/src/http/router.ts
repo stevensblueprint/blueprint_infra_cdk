@@ -14,6 +14,7 @@ import {
   SignatureInputSchema,
   StatusRequestSchema,
   TemplateCreateSchema,
+  TrashRequestSchema,
   TemplateUpdateSchema,
 } from "../schemas.js";
 import type { MailService } from "../service.js";
@@ -69,6 +70,8 @@ const routes: [string, RegExp, Handler][] = [
   ["POST", new RegExp(`^/api/mailboxes/${SEG}/conversations/${SEG}/reply$`), (m, r, actor, svc) => svc.reply(actor, m[1]!, m[2]!, body(ReplyRequestSchema, r))],
   ["POST", /^\/api\/compose$/, (_m, r, actor, svc) => svc.compose(actor, body(ComposeRequestSchema, r))],
   ["POST", new RegExp(`^/api/mailboxes/${SEG}/conversations/${SEG}/status$`), (m, r, actor, svc) => svc.setStatus(actor, m[1]!, m[2]!, body(StatusRequestSchema, r))],
+  ["POST", new RegExp(`^/api/mailboxes/${SEG}/conversations/${SEG}/trash$`), (m, r, actor, svc) => svc.trash(actor, m[1]!, m[2]!, body(TrashRequestSchema, r))],
+  ["POST", new RegExp(`^/api/mailboxes/${SEG}/conversations/${SEG}/restore$`), (m, r, actor, svc) => svc.restore(actor, m[1]!, m[2]!, body(TrashRequestSchema, r))],
   [
     "GET",
     new RegExp(`^/api/mailboxes/${SEG}/conversations/${SEG}/messages$`),

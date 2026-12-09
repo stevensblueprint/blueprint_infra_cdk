@@ -343,13 +343,13 @@ describe("replying", () => {
     expect((await h.service.listConversations({ view: "sent" })).conversations.map((c) => c.id)).toEqual([res.conversation.id]);
   });
 
-  it("shows the sender's own signature wordmark as text, without the blocked-images notice", async () => {
+  it("shows the sender's own signature wordmark, without the blocked-images notice", async () => {
     const h = await makeHarness();
     const wordmark = `<img src="${h.config.webBaseUrl}/brand/wordmark-blue@3x.png" width="94" height="19" alt="Stevens Blueprint">`;
     const res = await h.service.compose(alice, { mailboxId: "sponsor", requestKey: key(), subject: "Hi", to: [{ address: "lead@company.example.org" }], cc: [], html: `<p>Hello</p><p>${wordmark}</p>` });
     expect((await simpleParser(h.transport.calls[0]!.raw)).html).toContain(`${h.config.webBaseUrl}/brand/wordmark-blue@3x.png`); // recipients get the image
     const m = (await h.service.getConversation("sponsor", res.conversation.id)).messages[0]!;
-    expect(m.html).toContain("<span>Stevens Blueprint</span>");
+    expect(m.html).toContain(`<img src="${h.config.webBaseUrl}/brand/wordmark-blue@3x.png" width="94" height="19" alt="Stevens Blueprint" />`);
     expect(m.remoteContentBlocked).toBe(false);
   });
 
@@ -457,6 +457,135 @@ describe("a mailbox whose mail needs no response (inboundStatus resolved)", () =
     await h.service.setStatus(alice, "hello", c.id, { expectedVersion: c.version, status: "resolved" });
     await deliverTo(h, "hello", "Re: Plain question", await firstMessageId(h, "hello", c.id));
     expect((await h.service.listConversations({ mailboxId: "hello" })).conversations[0]).toMatchObject({ id: c.id, status: "needs_response", unread: true });
+  });
+});
+
+describe("trash", () => {
+  const to = (mb: string) => `${mb}@sitblueprint.com`;
+  const DAY = 86_400_000;
+  const views = ["all", "unread", "needs_response", "sent", "resolved"] as const;
+  const ids = async (h: Harness, q: Parameters<MailService["listConversations"]>[0]) => (await h.service.listConversations(q)).conversations.map((c) => c.id);
+  const deliverOne = async (h: Harness, mb: string, subject: string, extra: Partial<Parameters<typeof mail>[0]> = {}) => {
+    await h.deliver(await mail({ from: "pat@example.org", to: to(mb), subject, ...extra }), [to(mb)]);
+    return (await h.service.listConversations({ mailboxId: mb, q: subject })).conversations[0]!;
+  };
+
+  it("moves a conversation out of every inbox view and into Trash, for all mailboxes and its own", async () => {
+    const h = await makeHarness();
+    const c = await deliverOne(h, "hello", "Volunteer day");
+    const kept = await deliverOne(h, "npo", "Grant");
+    const trashed = await h.service.trash(alice, "hello", c.id, { expectedVersion: c.version });
+    expect(trashed.trashedAt).toBeDefined();
+    for (const view of views) {
+      expect(await ids(h, { view })).not.toContain(c.id);
+      expect(await ids(h, { view, mailboxId: "hello" })).not.toContain(c.id);
+    }
+    expect(await ids(h, {})).toEqual([kept.id]);
+    expect(await ids(h, { view: "trash" })).toEqual([c.id]);
+    expect(await ids(h, { view: "trash", mailboxId: "hello" })).toEqual([c.id]);
+    expect(await ids(h, { view: "trash", mailboxId: "npo" })).toEqual([]);
+    expect(await ids(h, { view: "trash", q: "volunteer" })).toEqual([c.id]);
+    // Still readable from Trash, with who trashed it in its history.
+    const detail = await h.service.getConversation("hello", c.id);
+    expect(detail.trashedAt).toBe(trashed.trashedAt);
+    expect(detail.history.at(-1)).toMatchObject({ action: "trashed", actor: { name: alice.name } });
+  });
+
+  it("restores a conversation with the status it had", async () => {
+    const h = await makeHarness();
+    const c = await deliverOne(h, "hello", "Question");
+    const t = await h.service.trash(alice, "hello", c.id, { expectedVersion: c.version });
+    const r = await h.service.restore(alice, "hello", c.id, { expectedVersion: t.version });
+    expect(r.trashedAt).toBeUndefined();
+    expect(r.status).toBe("needs_response");
+    expect(await ids(h, { view: "needs_response" })).toEqual([c.id]);
+    expect(await ids(h, { view: "trash" })).toEqual([]);
+    expect((await h.service.getConversation("hello", c.id)).history.at(-1)).toMatchObject({ action: "restored" });
+  });
+
+  it("refuses a stale version, and trashing twice or restoring an inbox conversation changes nothing", async () => {
+    const h = await makeHarness();
+    const c = await deliverOne(h, "hello", "Twice");
+    const t = await h.service.trash(alice, "hello", c.id, { expectedVersion: c.version });
+    await expect(h.service.trash(alice, "hello", c.id, { expectedVersion: c.version })).rejects.toMatchObject({ code: "conflict" });
+    expect(await h.service.trash(alice, "hello", c.id, { expectedVersion: t.version })).toEqual(t);
+    const r = await h.service.restore(alice, "hello", c.id, { expectedVersion: t.version });
+    expect(await h.service.restore(alice, "hello", c.id, { expectedVersion: r.version })).toEqual(r);
+  });
+
+  it("new mail brings a trashed conversation back to the inbox; imported history does not", async () => {
+    const h = await makeHarness();
+    const c = await deliverOne(h, "hello", "Follow up");
+    const first = (await h.store.getConversationWithItems("hello", c.id))!.messages[0]!.rfcMessageId;
+    await h.service.trash(alice, "hello", c.id, { expectedVersion: c.version });
+    await h.deliver(await mail({ from: "pat@example.org", to: to("hello"), subject: "Re: Follow up", inReplyTo: first }), [to("hello")], { backfill: true });
+    expect(await ids(h, { view: "trash" })).toEqual([c.id]);
+    await h.deliver(await mail({ from: "pat@example.org", to: to("hello"), subject: "Re: Follow up", inReplyTo: first }), [to("hello")]);
+    expect(await ids(h, { view: "trash" })).toEqual([]);
+    expect((await h.service.listConversations({ view: "needs_response" })).conversations[0]).toMatchObject({ id: c.id, unread: true, messageCount: 3 });
+  });
+
+  it("replying from Trash brings the conversation back", async () => {
+    const h = await makeHarness();
+    const c = await deliverOne(h, "hello", "Reply from trash");
+    const t = await h.service.trash(alice, "hello", c.id, { expectedVersion: c.version });
+    await h.service.reply(alice, "hello", c.id, { requestKey: key(), to: [{ address: "pat@example.org" }], cc: [], html: "Thanks!" });
+    expect(await ids(h, { view: "trash" })).toEqual([]);
+    expect(await ids(h, { view: "sent" })).toEqual([c.id]);
+  });
+
+  it("purges conversations trashed 30 days ago with their rows and stored bodies, and keeps newer ones", async () => {
+    const h = await makeHarness();
+    const old = await deliverOne(h, "hello", "Old spam");
+    await h.service.reply(alice, "hello", old.id, { requestKey: key(), to: [{ address: "pat@example.org" }], cc: [], html: "No thanks" });
+    const recent = await deliverOne(h, "npo", "Recent");
+    const inbox = await deliverOne(h, "sponsor", "Keep me");
+    const before = (await h.store.getConversationWithItems("hello", old.id))!;
+    const oldNow = (await h.service.listConversations({ mailboxId: "hello" })).conversations[0]!;
+    await h.service.trash(alice, "hello", old.id, { expectedVersion: oldNow.version });
+    h.clock.now = new Date(h.clock.now.getTime() + 20 * DAY);
+    await h.service.trash(alice, "npo", recent.id, { expectedVersion: recent.version });
+    h.clock.now = new Date(h.clock.now.getTime() + 10 * DAY + 60_000);
+
+    expect(await h.service.purgeTrash()).toEqual({ purged: 1, kept: 0 });
+    expect(await h.store.getConversationWithItems("hello", old.id)).toBeUndefined();
+    for (const m of before.messages) {
+      expect(await h.blobs.get(m.body)).toBeUndefined();
+      if (m.direction === "outbound") expect(await h.blobs.get(m.raw)).toBeUndefined();
+      expect(await h.store.findConversationByRfcId("hello", m.rfcMessageId)).toBeUndefined();
+    }
+    expect(await ids(h, { view: "trash" })).toEqual([recent.id]);
+    expect(await ids(h, {})).toEqual([inbox.id]);
+    await expect(h.service.getConversation("hello", old.id)).rejects.toMatchObject({ code: "not_found" });
+    expect(await h.service.purgeTrash()).toEqual({ purged: 0, kept: 0 });
+  });
+
+  it("does not bring a purged conversation back when the same email is delivered or imported again", async () => {
+    const h = await makeHarness();
+    const raw = await mail({ from: "pat@example.org", to: to("hello"), subject: "Gone" });
+    await h.deliver(raw, [to("hello")], { sesMessageId: "purgedonce000000000001" });
+    const c = (await h.service.listConversations({ mailboxId: "hello" })).conversations[0]!;
+    await h.service.trash(alice, "hello", c.id, { expectedVersion: c.version });
+    h.clock.now = new Date(h.clock.now.getTime() + 31 * DAY);
+    expect(await h.service.purgeTrash()).toEqual({ purged: 1, kept: 0 });
+    await h.deliver(raw, [to("hello")], { sesMessageId: "purgedonce000000000001" });
+    await h.deliver(raw, [to("hello")], { sesMessageId: "purgedonce000000000001", backfill: true });
+    expect(await ids(h, {})).toEqual([]);
+  });
+
+  it("keeps a conversation that was restored, or got new mail, after the purge read it", async () => {
+    const h = await makeHarness();
+    const c = await deliverOne(h, "hello", "Race");
+    const t = await h.service.trash(alice, "hello", c.id, { expectedVersion: c.version });
+    h.clock.now = new Date(h.clock.now.getTime() + 31 * DAY);
+    // The conversation row is deleted only at the version the purge read.
+    await h.service.restore(alice, "hello", c.id, { expectedVersion: t.version });
+    expect(await h.store.deleteTrashedConversation("hello", c.id, t.version)).toBe(false);
+    const again = (await h.service.listConversations({ mailboxId: "hello" })).conversations[0]!;
+    const t2 = await h.service.trash(alice, "hello", c.id, { expectedVersion: again.version });
+    expect(await h.store.deleteTrashedConversation("hello", c.id, t2.version - 1)).toBe(false);
+    expect(await h.service.purgeTrash()).toEqual({ purged: 0, kept: 0 }); // trashed again just now
+    expect(await ids(h, { view: "trash" })).toEqual([c.id]);
   });
 });
 

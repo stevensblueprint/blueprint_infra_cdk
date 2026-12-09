@@ -32,6 +32,8 @@ export interface ConversationRecord {
   flags: MessageFlag[];
   searchText: string;
   createdAt: string;
+  /** Set while the conversation is in Trash (see `ConversationSummary.trashedAt`). */
+  trashedAt?: string;
 }
 
 export interface BlobRef {

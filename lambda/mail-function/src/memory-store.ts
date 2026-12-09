@@ -139,12 +139,17 @@ export class MemoryMailStore implements MailStore {
     let conversation: ConversationRecord | undefined;
     const messages: MessageRecord[] = [];
     const audit: AuditRecord[] = [];
+    const rowKeys: ItemKey[] = [];
     for (const item of this.partition(keys.conversationPartition(mailboxId, id))) {
-      if (item.type === "conversation") conversation = recordOf<ConversationRecord>(item);
-      else if (item.type === "message") messages.push(recordOf<MessageRecord>(item)!);
+      if (item.type === "conversation") {
+        conversation = recordOf<ConversationRecord>(item);
+        continue;
+      }
+      rowKeys.push({ pk: item.pk as string, sk: item.sk as string });
+      if (item.type === "message") messages.push(recordOf<MessageRecord>(item)!);
       else if (item.type === "audit") audit.push(recordOf<AuditRecord>(item)!);
     }
-    return conversation ? { conversation, messages, audit } : undefined;
+    return conversation ? { conversation, messages, audit, rowKeys } : undefined;
   }
 
   async queryActivity(partition: ActivityPartition, before: string | undefined, limit: number): Promise<{ items: ConversationRecord[]; exhausted: boolean }> {
@@ -197,6 +202,23 @@ export class MemoryMailStore implements MailStore {
     const key = keys.conversation(mailboxId, id);
     const item = this.read(key);
     if (item?.unread === true && item.version === version) this.write({ ...item, ...key, unread: false });
+  }
+
+  async deleteTrashedConversation(mailboxId: string, id: string, version: number): Promise<boolean> {
+    const key = keys.conversation(mailboxId, id);
+    const item = this.read(key);
+    if (!item || item.trashedAt === undefined || item.version !== version) return false;
+    this.remove(key);
+    return true;
+  }
+
+  async deleteItems(itemKeys: ItemKey[]): Promise<void> {
+    for (const key of itemKeys) this.remove(key);
+  }
+
+  async deleteRfcIdIf(mailboxId: string, rfcId: string, conversationId: string): Promise<void> {
+    const key = keys.rfcId(mailboxId, rfcId);
+    if (this.read(key)?.conversationId === conversationId) this.remove(key);
   }
 
   // ---- send attempts --------------------------------------------------------------------------

@@ -21,10 +21,17 @@ import type {
  * together. See docs/blueprint_mail.md for the key map and throughput tradeoff.
  */
 
+/**
+ * A trashed conversation moves to the trash partitions of the same indexes, so the inbox lists never
+ * read it: "trash" (all mailboxes) and "mailboxTrash" hold Trash, and its status partition becomes
+ * TRASH#<status>, which nothing lists.
+ */
 export type ActivityPartition =
   | { kind: "all" }
   | { kind: "status"; status: ConversationStatus }
-  | { kind: "mailbox"; mailboxId: string };
+  | { kind: "mailbox"; mailboxId: string }
+  | { kind: "trash" }
+  | { kind: "mailboxTrash"; mailboxId: string };
 
 export const ACTIVITY_SORT_KEY = "activityKey";
 const INDEX_PARTITION_KEYS = { gsi1: "gsi1pk", gsi2: "gsi2pk", gsi3: "gsi3pk" } as const;
@@ -39,6 +46,10 @@ export function activityIndex(p: ActivityPartition): { index: ActivityIndex; att
       return { index: "gsi2", attribute: INDEX_PARTITION_KEYS.gsi2, value: "ALL" };
     case "status":
       return { index: "gsi3", attribute: INDEX_PARTITION_KEYS.gsi3, value: `ALL#${p.status}` };
+    case "mailboxTrash":
+      return { index: "gsi1", attribute: INDEX_PARTITION_KEYS.gsi1, value: `TRASH#MB#${p.mailboxId}` };
+    case "trash":
+      return { index: "gsi2", attribute: INDEX_PARTITION_KEYS.gsi2, value: "TRASH" };
   }
 }
 
@@ -93,12 +104,13 @@ export function recordOf<T>(item: Record<string, unknown> | undefined): T | unde
 
 export function conversationItem(c: ConversationRecord): Record<string, unknown> {
   const sort = activityKey(c);
+  const trashed = Boolean(c.trashedAt);
   return {
     ...keys.conversation(c.mailboxId, c.id),
     type: "conversation",
-    [INDEX_PARTITION_KEYS.gsi1]: activityIndex({ kind: "mailbox", mailboxId: c.mailboxId }).value,
-    [INDEX_PARTITION_KEYS.gsi2]: activityIndex({ kind: "all" }).value,
-    [INDEX_PARTITION_KEYS.gsi3]: activityIndex({ kind: "status", status: c.status }).value,
+    [INDEX_PARTITION_KEYS.gsi1]: activityIndex(trashed ? { kind: "mailboxTrash", mailboxId: c.mailboxId } : { kind: "mailbox", mailboxId: c.mailboxId }).value,
+    [INDEX_PARTITION_KEYS.gsi2]: activityIndex(trashed ? { kind: "trash" } : { kind: "all" }).value,
+    [INDEX_PARTITION_KEYS.gsi3]: trashed ? `TRASH#${c.status}` : activityIndex({ kind: "status", status: c.status }).value,
     [ACTIVITY_SORT_KEY]: sort,
     ...c,
   };
@@ -232,10 +244,11 @@ export interface MailStore {
   rfcRefPut(mailboxId: string, rfcId: string, conversationId: string): Promise<void>;
 
   getConversation(mailboxId: string, id: string): Promise<ConversationRecord | undefined>;
+  /** `rowKeys`: the keys of every row in the conversation's partition except the conversation row itself. */
   getConversationWithItems(
     mailboxId: string,
     id: string,
-  ): Promise<{ conversation: ConversationRecord; messages: MessageRecord[]; audit: AuditRecord[] } | undefined>;
+  ): Promise<{ conversation: ConversationRecord; messages: MessageRecord[]; audit: AuditRecord[]; rowKeys: ItemKey[] } | undefined>;
   /**
    * Up to `limit` conversations of one partition, newest activity first, with `activityKey` below
    * `before` (from the top when undefined). `exhausted`: nothing older remains.
@@ -262,6 +275,15 @@ export interface MailStore {
    * the reader was shown); a no-op when already read, changed since, or missing.
    */
   markRead(mailboxId: string, id: string, version: number): Promise<void>;
+  /**
+   * Deletes the conversation row only while it is still in Trash at version `version`; false, deleting
+   * nothing, when it was restored, changed or is gone.
+   */
+  deleteTrashedConversation(mailboxId: string, id: string, version: number): Promise<boolean>;
+  /** Deletes these rows; a missing row is fine. */
+  deleteItems(keys: ItemKey[]): Promise<void>;
+  /** Deletes an RFC Message-ID row only while it still points at `conversationId`. */
+  deleteRfcIdIf(mailboxId: string, rfcId: string, conversationId: string): Promise<void>;
 
   getOutbox(messageId: string): Promise<OutboxPointer | undefined>;
   /** Conditional attempt write; returns false when the stored attempt is not in the expected state. */

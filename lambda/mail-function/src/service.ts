@@ -53,6 +53,7 @@ import type {
   StatusInput,
   TemplateFields,
   TemplateUpdate,
+  TrashInput,
 } from "./schemas.js";
 import { STARTER_TEMPLATES } from "./starter-templates.js";
 import {
@@ -93,6 +94,8 @@ const UNKNOWN_SEND = "No confirmation from SES. The message may or may not have 
 /** Conversations a list request may examine before it returns a short page with a cursor. */
 const LIST_SCAN_BUDGET = 2000;
 const LIST_READ_PAGE = 100;
+/** Days a conversation stays in Trash before `purgeTrash` deletes it. */
+export const TRASH_RETENTION_DAYS = 30;
 
 function encodeListCursor(partition: string, before: string): string {
   return Buffer.from(JSON.stringify({ p: partition, b: before })).toString("base64url");
@@ -402,6 +405,7 @@ export class MailService {
       unread: c.unread,
       version: c.version,
       flags: c.flags,
+      ...(c.trashedAt ? { trashedAt: c.trashedAt } : {}),
     };
   }
 
@@ -418,11 +422,17 @@ export class MailService {
     const view = q.view ?? "all";
     const mailbox = q.mailboxId ? this.mailboxFor(q.mailboxId) : undefined;
     const needle = q.q?.trim().toLowerCase().slice(0, 200);
-    const partition: ActivityPartition = mailbox
-      ? { kind: "mailbox", mailboxId: mailbox.id }
-      : view === "needs_response" || view === "resolved"
-        ? { kind: "status", status: view }
-        : { kind: "all" };
+    // Trash is its own partitions; every other view reads partitions that hold no trashed conversation.
+    const partition: ActivityPartition =
+      view === "trash"
+        ? mailbox
+          ? { kind: "mailboxTrash", mailboxId: mailbox.id }
+          : { kind: "trash" }
+        : mailbox
+          ? { kind: "mailbox", mailboxId: mailbox.id }
+          : view === "needs_response" || view === "resolved"
+            ? { kind: "status", status: view }
+            : { kind: "all" };
     const partitionId = activityIndex(partition).value;
     let before = decodeListCursor(q.cursor, partitionId);
     // Only SES mailboxes hold conversations so far.
@@ -441,6 +451,8 @@ export class MailService {
           return Boolean(c.lastOutboundAt);
         case "resolved":
           return c.status === "resolved";
+        case "trash":
+          return true;
         default:
           return false;
       }
@@ -448,7 +460,7 @@ export class MailService {
     // shortcut: substring search scans the selected partition. Add a search index when common queries routinely exhaust the scan budget.
     const matches = (c: ConversationRecord) => configured.has(c.mailboxId) && (!needle || c.searchText.includes(needle)) && inView(c);
     // The partition alone is the view for "all" and for a status partition; anything else filters.
-    const filtered = Boolean(needle) || !(view === "all" || partition.kind === "status");
+    const filtered = Boolean(needle) || !(view === "all" || view === "trash" || partition.kind === "status");
 
     const found: ConversationRecord[] = [];
     let examined = 0;
@@ -665,6 +677,65 @@ export class MailService {
       if (status === c.status) return undefined;
       return { next: { ...c, status }, audit: this.audit(c, actor, "status_changed", `${c.status} → ${status}`) };
     });
+  }
+
+  /** Moves a conversation to Trash. Anyone can restore it until it is purged (`purgeTrash`). */
+  async trash(actor: Actor, mailboxId: string, conversationId: string, req: TrashInput): Promise<ConversationSummary> {
+    return this.changeState(actor, mailboxId, conversationId, req.expectedVersion, (c) => {
+      if (c.trashedAt) return undefined;
+      return { next: { ...c, trashedAt: this.now().toISOString() }, audit: this.audit(c, actor, "trashed") };
+    });
+  }
+
+  /** Brings a trashed conversation back to the inbox with the status it had. */
+  async restore(actor: Actor, mailboxId: string, conversationId: string, req: TrashInput): Promise<ConversationSummary> {
+    return this.changeState(actor, mailboxId, conversationId, req.expectedVersion, (c) => {
+      if (!c.trashedAt) return undefined;
+      const { trashedAt: _restored, ...rest } = c;
+      return { next: rest, audit: this.audit(c, actor, "restored") };
+    });
+  }
+
+  /**
+   * Deletes every conversation trashed more than TRASH_RETENTION_DAYS ago: its rows, its message
+   * bodies and its sent copies. Runs once a day. A conversation restored or changed meanwhile is kept
+   * (the conversation row is deleted only at the version read here). The original received email stays
+   * in the inbound bucket, which Mail only reads, and the ingest marker stays so a redelivery or a
+   * rerun of the historical import does not bring the conversation back.
+   */
+  async purgeTrash(): Promise<{ purged: number; kept: number }> {
+    const cutoff = new Date(this.now().getTime() - TRASH_RETENTION_DAYS * 86_400_000).toISOString();
+    const due: ConversationRecord[] = [];
+    let before: string | undefined;
+    for (;;) {
+      const page = await this.d.store.queryActivity({ kind: "trash" }, before, 100);
+      for (const c of page.items) {
+        before = activityKey(c);
+        if (c.trashedAt && c.trashedAt <= cutoff) due.push(c);
+      }
+      if (page.exhausted || page.items.length === 0) break;
+    }
+    let purged = 0;
+    for (const c of due) if (await this.purgeConversation(c.mailboxId, c.id, cutoff)) purged++;
+    return { purged, kept: due.length - purged };
+  }
+
+  private async purgeConversation(mailboxId: string, conversationId: string, cutoff: string): Promise<boolean> {
+    const found = await this.d.store.getConversationWithItems(mailboxId, conversationId);
+    if (!found?.conversation.trashedAt || found.conversation.trashedAt > cutoff) return false;
+    // Every change to a conversation's rows also bumps its version, so at this version the rows read
+    // above are all of them. Anything stored after this delete starts a new conversation.
+    if (!(await this.d.store.deleteTrashedConversation(mailboxId, conversationId, found.conversation.version))) return false;
+    const { appBucket } = this.d.config;
+    for (const m of found.messages) {
+      await this.d.blobs.delete(m.body);
+      if (m.raw.bucket === appBucket) await this.d.blobs.delete(m.raw);
+    }
+    await this.d.store.deleteItems(found.rowKeys);
+    const ids = new Set(found.messages.flatMap((m) => [m.rfcMessageId, ...(m.inReplyTo ? [m.inReplyTo] : []), ...m.references]));
+    for (const id of ids) if (id) await this.d.store.deleteRfcIdIf(mailboxId, id, conversationId);
+    logger.info("purged trashed conversation", { mailboxId, conversationId, messages: found.messages.length });
+    return true;
   }
 
   // Sending
@@ -1029,6 +1100,8 @@ export class MailService {
             lastDirection: "outbound" as const,
             status: sent && base.status !== "resolved" ? ("waiting" as const) : base.status,
             unread: false,
+            // Replying from Trash brings the conversation back.
+            trashedAt: undefined,
           }
         : {}),
     };
@@ -1269,6 +1342,8 @@ export class MailService {
                 : "needs_response",
             unread: envelope.backfill ? (c ? base.unread : false) : true,
             flags: [...new Set([...base.flags, ...flags])],
+            // New mail brings a trashed conversation back to the inbox; imported history leaves it in Trash.
+            trashedAt: envelope.backfill ? base.trashedAt : undefined,
           };
           return { ...next, searchText: searchText(next, mailbox) };
         },

@@ -130,12 +130,17 @@ export class DynamoMailStore implements MailStore {
     let conversation: ConversationRecord | undefined;
     const messages: MessageRecord[] = [];
     const audit: AuditRecord[] = [];
+    const rowKeys: ItemKey[] = [];
     for (const item of await this.queryPartition(keys.conversationPartition(mailboxId, id))) {
-      if (item.type === "conversation") conversation = recordOf<ConversationRecord>(item);
-      else if (item.type === "message") messages.push(recordOf<MessageRecord>(item)!);
+      if (item.type === "conversation") {
+        conversation = recordOf<ConversationRecord>(item);
+        continue;
+      }
+      rowKeys.push({ pk: item.pk as string, sk: item.sk as string });
+      if (item.type === "message") messages.push(recordOf<MessageRecord>(item)!);
       else if (item.type === "audit") audit.push(recordOf<AuditRecord>(item)!);
     }
-    return conversation ? { conversation, messages, audit } : undefined;
+    return conversation ? { conversation, messages, audit, rowKeys } : undefined;
   }
 
   async queryActivity(partition: ActivityPartition, before: string | undefined, limit: number): Promise<{ items: ConversationRecord[]; exhausted: boolean }> {
@@ -202,6 +207,43 @@ export class DynamoMailStore implements MailStore {
           UpdateExpression: "SET unread = :f",
           ConditionExpression: "attribute_exists(pk) AND unread = :t AND version = :v",
           ExpressionAttributeValues: { ":f": false, ":t": true, ":v": version },
+        }),
+      );
+    } catch (err) {
+      if (!isConditionFailure(err)) throw err;
+    }
+  }
+
+  async deleteTrashedConversation(mailboxId: string, id: string, version: number): Promise<boolean> {
+    try {
+      await this.doc.send(
+        new DeleteCommand({
+          TableName: this.table,
+          Key: keys.conversation(mailboxId, id),
+          ConditionExpression: "attribute_exists(trashedAt) AND version = :v",
+          ExpressionAttributeValues: { ":v": version },
+        }),
+      );
+      return true;
+    } catch (err) {
+      if (isConditionFailure(err)) return false;
+      throw err;
+    }
+  }
+
+  async deleteItems(itemKeys: ItemKey[]): Promise<void> {
+    // One request per row keeps this simple; a purge deletes a few dozen rows a day at most.
+    for (const key of itemKeys) await this.doc.send(new DeleteCommand({ TableName: this.table, Key: key }));
+  }
+
+  async deleteRfcIdIf(mailboxId: string, rfcId: string, conversationId: string): Promise<void> {
+    try {
+      await this.doc.send(
+        new DeleteCommand({
+          TableName: this.table,
+          Key: keys.rfcId(mailboxId, rfcId),
+          ConditionExpression: "conversationId = :c",
+          ExpressionAttributeValues: { ":c": conversationId },
         }),
       );
     } catch (err) {
