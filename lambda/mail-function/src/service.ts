@@ -1257,9 +1257,16 @@ export class MailService {
             lastDirection: date >= base.lastActivityAt ? "inbound" : base.lastDirection,
             messageCount: base.messageCount + 1,
             // A mailbox nobody answers never reopens a conversation, and neither does an automatic reply
-            // (out of office) to one that exists; any other inbound mail does.
-            status: mailbox.inboundStatus === "resolved" || (c && parsed.autoReply) ? base.status : "needs_response",
-            unread: true,
+            // (out of office) to one that exists; any other inbound mail does. Mail copied in by the
+            // historical import is history: it starts resolved and read, and never reopens or marks unread.
+            status: envelope.backfill
+              ? c
+                ? base.status
+                : "resolved"
+              : mailbox.inboundStatus === "resolved" || (c && parsed.autoReply)
+                ? base.status
+                : "needs_response",
+            unread: envelope.backfill ? (c ? base.unread : false) : true,
             flags: [...new Set([...base.flags, ...flags])],
           };
           return { ...next, searchText: searchText(next, mailbox) };

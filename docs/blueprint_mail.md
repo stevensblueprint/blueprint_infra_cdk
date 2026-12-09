@@ -291,3 +291,21 @@ The inbound raw-mail bucket was `RemovalPolicy.DESTROY` with `autoDeleteObjects`
 **Stage 1: retain the bucket resource.** The bucket gets `DeletionPolicy` and `UpdateReplacePolicy` `Retain`, set as raw template overrides on the `CfnBucket`. aws-cdk-lib refuses `autoDeleteObjects` unless the bucket's own removal policy is `DESTROY`, so the L2 prop stays `DESTROY`. `autoDeleteObjects`, its tag, bucket policy statement and custom resource stay. The provider function is the installed CDK's handler, which checks the tag before deleting anything and never deletes on update. The bucket's logical ID stays `EmailToDiscordConstructInboundEmailBucket0AA51E5C`. If the bucket appears in the change set, it must show **Replacement: False**.
 
 **Stage 2: retire automatic object deletion.** In `email-to-discord-construct.ts`, replace `removalPolicy: RemovalPolicy.DESTROY, autoDeleteObjects: true` with `removalPolicy: RemovalPolicy.RETAIN`, delete the two `addOverride` lines and their `cfnEmailBucket` constant, and update the Stage 1 test. CloudFormation removes the tag and the bucket policy statement while it updates the bucket, then deletes the custom resource during cleanup. By then the bucket has no tag and the handler has no access, so nothing is emptied. Back up the bucket again first. The change set must show the bucket as **Modify** (tags) with **Replacement: False**, the bucket policy as **Modify**, and only the auto-delete custom resource, its provider function and role as **Remove**. If cleanup reports the custom resource as `DELETE_FAILED` (the handler can no longer read the bucket's tags), the update still completes and the objects stay.
+
+### Importing older mail
+
+Mail only ingests mail that arrives after it is deployed. `lambda/mail-function/scripts/import-history.ts` copies older mail from the inbound bucket. For each stored message it reads only the headers, builds the envelope the receipt handler would have queued (envelope recipients from SES's `Received: ... for` headers, spam/virus/SPF/DKIM/DMARC from the headers SES adds, timestamp from when the object was stored), and sends it to the ingest queue with `backfill: true`.
+
+- Imported mail starts **resolved and read**, so it doesn't fill Needs response. Imported mail never reopens or marks unread a conversation that already exists. Later live mail on an imported conversation behaves as usual.
+- Mail addressed only to mailboxes outside `--mailboxes` (for example design@) is skipped. Spam and failed-authentication flags and virus quarantine apply as for live mail.
+- Ingest skips a message it already has, so the import can be rerun, and mail that arrived after the deploy is not duplicated.
+- It prints counts only. Without `--send` it is a dry run.
+
+From `lambda/mail-function`, with AWS credentials for the stack's account and region:
+
+```
+npx tsx scripts/import-history.ts --bucket <inbound bucket> --queue-url <IngestQueue URL> \
+  --mailboxes hello@sitblueprint.com,npo@sitblueprint.com,sponsor@sitblueprint.com
+```
+
+Check the counts, then rerun with `--send`. Deploy the `backfill` handling first: an older ingest function treats imported mail as new.
