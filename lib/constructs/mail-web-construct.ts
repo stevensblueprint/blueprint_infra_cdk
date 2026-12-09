@@ -15,6 +15,11 @@ import {
 } from "aws-cdk-lib";
 /** Frontend repository whose GitHub Actions deploy the web app, and the only branch that may deploy */
 export const MAIL_WEB_REPOSITORY = "blueprint_mail";
+// GitHub IDs for stevensblueprint/blueprint_mail (owner.id and id from
+// GET /repos/stevensblueprint/blueprint_mail). The repo uses GitHub's
+// immutable OIDC subject, which includes them.
+export const MAIL_WEB_GITHUB_OWNER_ID = 96548587;
+export const MAIL_WEB_GITHUB_REPOSITORY_ID = 1490402588;
 export const MAIL_WEB_DEPLOY_BRANCH = "refs/heads/main";
 
 /**
@@ -187,13 +192,16 @@ export class MailWebConstruct extends Construct {
     // in the job, which would change the token subject). It can run
     // `aws s3 sync --delete` into this bucket and invalidate this
     // distribution, nothing else.
+    // blueprint_mail gets GitHub's immutable subject, which adds the owner and
+    // repo IDs: repo:<owner>@<ownerId>/<repo>@<repoId>:ref:<branch>. Match it
+    // exactly; a wildcard could be satisfied through a crafted environment name.
     this.deployRole = new iam.Role(this, "DeployRole", {
       roleName: `github-deployer-${MAIL_WEB_REPOSITORY}`,
       description: "GitHub Actions on blueprint_mail main: deploy the Mail web app",
       assumedBy: new iam.OpenIdConnectPrincipal(props.ghOidc).withConditions({
         StringEquals: {
           "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
-          "token.actions.githubusercontent.com:sub": `repo:${props.githubOwner}/${MAIL_WEB_REPOSITORY}:ref:${MAIL_WEB_DEPLOY_BRANCH}`,
+          "token.actions.githubusercontent.com:sub": `repo:${props.githubOwner}@${MAIL_WEB_GITHUB_OWNER_ID}/${MAIL_WEB_REPOSITORY}@${MAIL_WEB_GITHUB_REPOSITORY_ID}:ref:${MAIL_WEB_DEPLOY_BRANCH}`,
         },
       }),
     });
