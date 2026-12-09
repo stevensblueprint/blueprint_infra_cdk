@@ -187,13 +187,21 @@ export class MailWebConstruct extends Construct {
     // in the job, which would change the token subject). It can run
     // `aws s3 sync --delete` into this bucket and invalidate this
     // distribution, nothing else.
+    // Newer repos get GitHub's immutable subject, which adds the owner and
+    // repo IDs: repo:<owner>@<ownerId>/<repo>@<repoId>:ref:<branch>.
+    // Accept that form as well as the plain one.
     this.deployRole = new iam.Role(this, "DeployRole", {
       roleName: `github-deployer-${MAIL_WEB_REPOSITORY}`,
       description: "GitHub Actions on blueprint_mail main: deploy the Mail web app",
       assumedBy: new iam.OpenIdConnectPrincipal(props.ghOidc).withConditions({
         StringEquals: {
           "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
-          "token.actions.githubusercontent.com:sub": `repo:${props.githubOwner}/${MAIL_WEB_REPOSITORY}:ref:${MAIL_WEB_DEPLOY_BRANCH}`,
+        },
+        StringLike: {
+          "token.actions.githubusercontent.com:sub": [
+            `repo:${props.githubOwner}/${MAIL_WEB_REPOSITORY}:ref:${MAIL_WEB_DEPLOY_BRANCH}`,
+            `repo:${props.githubOwner}@*/${MAIL_WEB_REPOSITORY}@*:ref:${MAIL_WEB_DEPLOY_BRANCH}`,
+          ],
         },
       }),
     });
