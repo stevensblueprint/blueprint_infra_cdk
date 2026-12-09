@@ -35,6 +35,14 @@ if (config.emailDiscordMappings) {
     env,
     domainName: config.domainName,
     mappings: config.emailDiscordMappings,
+    mail: config.mail,
+    mailShared: {
+      userPool: authStack.authPool.userPool,
+      loginUrl: authStack.authPool.loginUrl,
+      certificateArn: config.certificateArn,
+      githubOwner: config.githubOwner,
+      ghOidc: githubStack.ghOidc,
+    },
   });
 }
 

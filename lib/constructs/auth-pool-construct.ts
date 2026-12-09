@@ -13,6 +13,8 @@ export interface AuthPoolConstructProps {
 export default class AuthPoolConstruct extends Construct {
   readonly userPool: cognito.UserPool;
   readonly identityPool: cognito.CfnIdentityPool;
+  /** Base URL of the managed login (custom) domain, e.g. https://auth.sitblueprint.com */
+  readonly loginUrl: string;
 
   constructor(scope: Construct, id: string, props: AuthPoolConstructProps) {
     super(scope, id);
@@ -48,9 +50,11 @@ export default class AuthPoolConstruct extends Construct {
       props.certificateArn,
     );
 
+    const authDomainName = `auth.${props.domainName}`; // auth.sitblueprint.com
+    this.loginUrl = `https://${authDomainName}`;
     const userPoolDomain = this.userPool.addDomain("BlueprintAuthDomain", {
       customDomain: {
-        domainName: `auth.${props.domainName}`, // auth.sitblueprint.com
+        domainName: authDomainName,
         certificate: authCert,
       },
     });

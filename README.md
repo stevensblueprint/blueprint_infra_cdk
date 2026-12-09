@@ -16,8 +16,9 @@ It provisions a comprehensive serverless environment including centralized authe
 
 1.  **Install Dependencies:**
     ```bash
-    npm install
+    npm ci
     ```
+    This also installs the Blueprint Mail functions' own locked dependencies (`lambda/mail-function`), which synthesis bundles. If your install skips lifecycle scripts (`--ignore-scripts`), run `npm ci --prefix lambda/mail-function` as well.
 
 2.  **Configure Environment:**
     Copy `.env.example` (if exists) or create `.env` following the [Configuration Guide](./docs/configuration.md).

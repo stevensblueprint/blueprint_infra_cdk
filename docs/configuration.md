@@ -16,6 +16,22 @@ This project relies on environment variables for configuration. You should defin
 | `NOTION_TOKEN` | Yes | Token for Notion integration (if applicable). | `secret_...` |
 | `WEBSITES` | Yes | A **JSON string** defining the websites to deploy. | See below |
 
+## Blueprint Mail (optional)
+
+Blueprint Mail is configured with `MAIL_*` variables, described in [blueprint_mail.md](blueprint_mail.md) and `.env.example`. Leave all of them out to skip it.
+
+`MAIL_MAILBOXES` lists the connected mailboxes as a JSON array (fields in [blueprint_mail.md](blueprint_mail.md#mailbox-config-mailboxes_json)). The production value connects hello@, npo@ and sponsor@; each one must also be a key of `EMAIL_DISCORD_MAPPINGS`, or synth fails:
+
+```bash
+MAIL_MAILBOXES='[{"id":"hello","provider":"ses","address":"hello@sitblueprint.com","displayName":"Stevens Blueprint"},{"id":"npo","provider":"ses","address":"npo@sitblueprint.com","displayName":"Stevens Blueprint"},{"id":"sponsor","provider":"ses","address":"sponsor@sitblueprint.com","displayName":"Stevens Blueprint"}]'
+```
+
+A mailbox may set `"inboundStatus": "resolved"` when nobody answers its mail: new conversations then start resolved (still unread) instead of in Needs response. Leave it out (the default is `needs_response`) for mailboxes the E-Board answers. If design@, which only receives Canva sign-in codes, is connected later, give it `"inboundStatus": "resolved"`.
+
+| Variable | Required | Description | Example |
+| :--- | :--- | :--- | :--- |
+| `MAIL_SENDER_ORGANIZATION` | No | Organisation name in the From line of sent mail, after the member's name: `"Rosa Diaz (Stevens Blueprint)"`. Defaults to `Stevens Blueprint`. 1-64 characters, without control characters, quotes, angle brackets, parentheses, backslashes or `@,;:[]`. | `Stevens Blueprint` |
+
 ## WEBSITES JSON Structure
 
 The `WEBSITES` variable must be a valid JSON array of objects stringified.

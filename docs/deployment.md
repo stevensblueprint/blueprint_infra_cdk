@@ -6,10 +6,11 @@ This guide details how to deploy the Blueprint Infrastructure to your AWS accoun
 
 Before you begin, ensure you have the following installed and configured:
 
-1.  **Node.js** (v18 or later)
+1.  **Node.js** 22.12 or later, 24, or 26 and later (not 23 or 25)
     ```bash
     node --version
     ```
+    The locked dependencies set these floors. `aws-cdk-lib` needs Node 20 or later. The Blueprint Mail functions' dependencies (`sanitize-html`, Vitest) need 22.12 or later and exclude the odd-numbered 23 and 25 lines. Node 20 still installs, synthesizes and deploys every stack (see Step 1), but cannot run the Mail tests.
 2.  **AWS CLI** (configured with credentials)
     ```bash
     aws configure
@@ -24,7 +25,20 @@ Before you begin, ensure you have the following installed and configured:
 Navigate to the project root and install the necessary Node.js packages:
 
 ```bash
-npm install
+npm ci
+```
+
+The root `postinstall` script (`scripts/install-mail-function.mjs`) also installs the Blueprint Mail functions' dependencies from their own lock file (`lambda/mail-function/package-lock.json`). Synthesis bundles those functions from that tree, so a deploy with Mail configured fails without it. The script never breaks an install that does not need Mail:
+
+- On Node 22.12+, 24 or 26+ it runs `npm ci --prefix lambda/mail-function`, under your own npm settings (including `engine-strict`). Every package in that lock file accepts these versions.
+- On older Node (20) it installs only the functions' runtime packages, with `--omit=dev --engine-strict=false`. Those packages are bundled for Lambda's Node 24 runtime and never run on the install machine, so an `engine-strict` setting cannot fail the root install because of them. Synthesis and deploys work, but the Mail tests do not.
+- If that install fails and no `MAIL_*` variable is set (in the environment or `.env`), the root install still succeeds with a warning, because a stack without Mail never bundles these functions. With Mail configured, the root install fails too.
+- `BLUEPRINT_SKIP_MAIL_INSTALL=1` skips it. `node scripts/install-mail-function.mjs --dry-run` prints what it would do.
+
+If your environment installs with `--ignore-scripts`, run the second install yourself:
+
+```bash
+npm ci --prefix lambda/mail-function
 ```
 
 ## Step 2: Configuration

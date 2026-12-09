@@ -1,0 +1,8 @@
+{
+  "comment": "Global secondary indexes of the Blueprint Mail table. lib/constructs/mail-construct.ts defines them for deploys (test/email-stack.test.ts checks it against this file); src/local/dynamodb-local.ts creates them for DynamoDB Local. Meaning: src/store.ts.",
+  "indexes": [
+    { "indexName": "gsi1", "partitionKey": "gsi1pk", "sortKey": "activityKey" },
+    { "indexName": "gsi2", "partitionKey": "gsi2pk", "sortKey": "activityKey" },
+    { "indexName": "gsi3", "partitionKey": "gsi3pk", "sortKey": "activityKey" }
+  ]
+}
