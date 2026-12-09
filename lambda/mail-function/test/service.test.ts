@@ -460,6 +460,69 @@ describe("a mailbox whose mail needs no response (inboundStatus resolved)", () =
   });
 });
 
+describe("historical import (backfill)", () => {
+  const to = (mb: string) => `${mb}@sitblueprint.com`;
+  const firstMessageId = async (h: Harness, mb: string, id: string) => (await h.store.getConversationWithItems(mb, id))!.messages[0]!.rfcMessageId;
+
+  it("files imported mail as resolved and read, outside Needs response", async () => {
+    const h = await makeHarness();
+    await h.deliver(await mail({ from: "x@example.org", to: to("hello"), subject: "Old question" }), [to("hello")], { backfill: true });
+    const c = (await h.service.listConversations({ mailboxId: "hello" })).conversations[0]!;
+    expect(c).toMatchObject({ subject: "Old question", status: "resolved", unread: false, messageCount: 1 });
+    expect((await h.service.listConversations({ view: "needs_response" })).conversations).toEqual([]);
+    expect((await h.service.listConversations({ view: "unread" })).conversations).toEqual([]);
+    expect((await h.service.listConversations({ q: "Old question" })).conversations.map((x) => x.id)).toEqual([c.id]);
+  });
+
+  it("never reopens or marks unread a conversation that already exists", async () => {
+    const h = await makeHarness();
+    await h.deliver(await mail({ from: "x@example.org", to: to("hello"), subject: "Live thread" }), [to("hello")]);
+    const live = (await h.service.listConversations({ mailboxId: "hello" })).conversations[0]!;
+    expect(live).toMatchObject({ status: "needs_response", unread: true });
+    const msgId = await firstMessageId(h, "hello", live.id);
+    await h.deliver(await mail({ from: "x@example.org", to: to("hello"), subject: "Re: Live thread", inReplyTo: msgId }), [to("hello")], { backfill: true });
+    expect((await h.service.listConversations({ mailboxId: "hello" })).conversations[0]).toMatchObject({ id: live.id, status: "needs_response", unread: true, messageCount: 2 });
+
+    await h.service.getConversation("hello", live.id); // read it
+    const read = (await h.service.listConversations({ mailboxId: "hello" })).conversations[0]!;
+    await h.service.setStatus(alice, "hello", live.id, { expectedVersion: read.version, status: "resolved" });
+    await h.deliver(await mail({ from: "x@example.org", to: to("hello"), subject: "Re: Live thread", inReplyTo: msgId }), [to("hello")], { backfill: true });
+    expect((await h.service.listConversations({ mailboxId: "hello" })).conversations[0]).toMatchObject({ id: live.id, status: "resolved", unread: false, messageCount: 3 });
+  });
+
+  it("keeps the newest message's preview when an older message is imported into the conversation", async () => {
+    const h = await makeHarness();
+    await h.deliver(await mail({ from: "x@example.org", to: to("hello"), subject: "Event", text: "See you Tuesday" }), [to("hello")]);
+    const c = (await h.service.listConversations({ mailboxId: "hello" })).conversations[0]!;
+    const msgId = await firstMessageId(h, "hello", c.id);
+    await h.deliver(await mail({ from: "x@example.org", to: to("hello"), subject: "Re: Event", text: "Initial inquiry from March", inReplyTo: msgId }), [to("hello")], {
+      backfill: true,
+      timestamp: "2026-03-10T12:00:00.000Z",
+    });
+    const after = (await h.service.listConversations({ mailboxId: "hello" })).conversations[0]!;
+    expect(after).toMatchObject({ id: c.id, messageCount: 2, lastActivityAt: c.lastActivityAt });
+    expect(after.snippet).toContain("See you Tuesday");
+  });
+
+  it("imports each received message once, so the import can be rerun", async () => {
+    const h = await makeHarness();
+    const raw = await mail({ from: "x@example.org", to: to("npo"), subject: "Partnership" });
+    await h.deliver(raw, [to("npo")], { backfill: true, sesMessageId: "importonce0000000001" });
+    await h.deliver(raw, [to("npo")], { backfill: true, sesMessageId: "importonce0000000001" });
+    const list = (await h.service.listConversations({ mailboxId: "npo" })).conversations;
+    expect(list).toHaveLength(1);
+    expect(list[0]).toMatchObject({ messageCount: 1, status: "resolved", unread: false });
+  });
+
+  it("leaves later live mail unchanged: a new reply reopens an imported conversation", async () => {
+    const h = await makeHarness();
+    await h.deliver(await mail({ from: "x@example.org", to: to("sponsor"), subject: "Sponsorship" }), [to("sponsor")], { backfill: true });
+    const c = (await h.service.listConversations({ mailboxId: "sponsor" })).conversations[0]!;
+    await h.deliver(await mail({ from: "x@example.org", to: to("sponsor"), subject: "Re: Sponsorship", inReplyTo: await firstMessageId(h, "sponsor", c.id) }), [to("sponsor")]);
+    expect((await h.service.listConversations({ mailboxId: "sponsor" })).conversations[0]).toMatchObject({ id: c.id, status: "needs_response", unread: true, messageCount: 2 });
+  });
+});
+
 describe("listing", () => {
   it("pages newest-first across mailboxes without gaps or duplicates", async () => {
     const h = await makeHarness();
