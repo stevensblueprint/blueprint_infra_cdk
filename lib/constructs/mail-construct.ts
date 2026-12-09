@@ -878,7 +878,7 @@ export class MailConstruct extends Construct {
     );
     alarm(
       "PurgeTrashErrorsAlarm",
-      "Blueprint Mail: the daily trash purge failed (trashed conversations are kept until a run succeeds)",
+      "Blueprint Mail: the daily trash purge failed for a conversation (the next run finishes it)",
       purgeTrash.metricErrors({ period: Duration.hours(1), statistic: "Sum" }),
       0,
     );

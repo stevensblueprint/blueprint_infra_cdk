@@ -17,6 +17,7 @@ import {
   signaturePut,
   starterTemplatesMarkerPut,
   templatePut,
+  type ActivityPartition,
   type MailStore,
 } from "../src/store.js";
 import { makeStore, stopDynamo } from "./harness.js";
@@ -155,11 +156,10 @@ describe("conversations and transactions", () => {
     expect(await store.getConversationWithItems("hello", "000000009zzzzzzzzzzzz")).toBeUndefined();
   });
 
-  it("keeps trashed conversations in the trash partitions only, and deletes one only while trashed at the expected version", async () => {
+  it("keeps trashed conversations in the trash partitions only, and a purge tombstone only in the purging list until it is done", async () => {
     const store = await makeStore();
     const c = conversation();
     await store.transact([conversationPut(c, 0)]);
-    expect(await store.deleteTrashedConversation("hello", c.id, c.version)).toBe(false); // not trashed
     const t = { ...c, version: c.version + 1, trashedAt: "2026-12-02T10:00:00.000Z" };
     await store.transact([conversationPut(t, c.version)]);
     expect(await ids(store, { kind: "all" }, undefined, 10)).toEqual([]);
@@ -168,10 +168,20 @@ describe("conversations and transactions", () => {
     expect(await ids(store, { kind: "trash" }, undefined, 10)).toEqual([`hello/${c.id}`]);
     expect(await ids(store, { kind: "mailboxTrash", mailboxId: "hello" }, undefined, 10)).toEqual([`hello/${c.id}`]);
     expect(await ids(store, { kind: "mailboxTrash", mailboxId: "npo" }, undefined, 10)).toEqual([]);
-    expect(await store.deleteTrashedConversation("hello", c.id, c.version)).toBe(false); // stale version
-    expect(await store.deleteTrashedConversation("hello", c.id, t.version)).toBe(true);
-    expect(await store.getConversation("hello", c.id)).toBeUndefined();
-    expect(await store.deleteTrashedConversation("hello", c.id, t.version)).toBe(false); // gone
+    const tomb = { ...t, version: t.version + 1, purgedAt: "2027-01-02T08:00:00.000Z" };
+    await store.transact([conversationPut(tomb, t.version)]);
+    const everyView: ActivityPartition[] = [
+      { kind: "all" },
+      { kind: "mailbox", mailboxId: "hello" },
+      { kind: "status", status: c.status },
+      { kind: "trash" },
+      { kind: "mailboxTrash", mailboxId: "hello" },
+    ];
+    for (const p of everyView) expect(await ids(store, p, undefined, 10)).toEqual([]);
+    expect(await ids(store, { kind: "purging" }, undefined, 10)).toEqual([`hello/${c.id}`]);
+    await store.transact([conversationPut({ ...tomb, version: tomb.version + 1, purgeDone: true }, tomb.version)]);
+    for (const p of [...everyView, { kind: "purging" } as const]) expect(await ids(store, p, undefined, 10)).toEqual([]);
+    expect(await store.getConversation("hello", c.id)).toMatchObject({ purgedAt: tomb.purgedAt, purgeDone: true });
   });
 
   it("deletes rows by key, and an RFC Message-ID row only while it points at the conversation", async () => {

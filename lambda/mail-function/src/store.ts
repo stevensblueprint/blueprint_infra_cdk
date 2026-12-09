@@ -31,7 +31,9 @@ export type ActivityPartition =
   | { kind: "status"; status: ConversationStatus }
   | { kind: "mailbox"; mailboxId: string }
   | { kind: "trash" }
-  | { kind: "mailboxTrash"; mailboxId: string };
+  | { kind: "mailboxTrash"; mailboxId: string }
+  /** Conversations whose purge started and has not finished (see `ConversationRecord.purgedAt`). */
+  | { kind: "purging" };
 
 export const ACTIVITY_SORT_KEY = "activityKey";
 const INDEX_PARTITION_KEYS = { gsi1: "gsi1pk", gsi2: "gsi2pk", gsi3: "gsi3pk" } as const;
@@ -50,6 +52,8 @@ export function activityIndex(p: ActivityPartition): { index: ActivityIndex; att
       return { index: "gsi1", attribute: INDEX_PARTITION_KEYS.gsi1, value: `TRASH#MB#${p.mailboxId}` };
     case "trash":
       return { index: "gsi2", attribute: INDEX_PARTITION_KEYS.gsi2, value: "TRASH" };
+    case "purging":
+      return { index: "gsi2", attribute: INDEX_PARTITION_KEYS.gsi2, value: "PURGING" };
   }
 }
 
@@ -104,6 +108,11 @@ export function recordOf<T>(item: Record<string, unknown> | undefined): T | unde
 
 export function conversationItem(c: ConversationRecord): Record<string, unknown> {
   const sort = activityKey(c);
+  if (c.purgedAt) {
+    // A tombstone is in no view; only an unfinished purge stays listed, so the next run finds it.
+    const purging = c.purgeDone ? {} : { [INDEX_PARTITION_KEYS.gsi2]: activityIndex({ kind: "purging" }).value, [ACTIVITY_SORT_KEY]: sort };
+    return { ...keys.conversation(c.mailboxId, c.id), type: "conversation", ...purging, ...c };
+  }
   const trashed = Boolean(c.trashedAt);
   return {
     ...keys.conversation(c.mailboxId, c.id),
@@ -275,11 +284,6 @@ export interface MailStore {
    * the reader was shown); a no-op when already read, changed since, or missing.
    */
   markRead(mailboxId: string, id: string, version: number): Promise<void>;
-  /**
-   * Deletes the conversation row only while it is still in Trash at version `version`; false, deleting
-   * nothing, when it was restored, changed or is gone.
-   */
-  deleteTrashedConversation(mailboxId: string, id: string, version: number): Promise<boolean>;
   /** Deletes these rows; a missing row is fine. */
   deleteItems(keys: ItemKey[]): Promise<void>;
   /** Deletes an RFC Message-ID row only while it still points at `conversationId`. */

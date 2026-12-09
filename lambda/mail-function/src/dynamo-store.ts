@@ -214,23 +214,6 @@ export class DynamoMailStore implements MailStore {
     }
   }
 
-  async deleteTrashedConversation(mailboxId: string, id: string, version: number): Promise<boolean> {
-    try {
-      await this.doc.send(
-        new DeleteCommand({
-          TableName: this.table,
-          Key: keys.conversation(mailboxId, id),
-          ConditionExpression: "attribute_exists(trashedAt) AND version = :v",
-          ExpressionAttributeValues: { ":v": version },
-        }),
-      );
-      return true;
-    } catch (err) {
-      if (isConditionFailure(err)) return false;
-      throw err;
-    }
-  }
-
   async deleteItems(itemKeys: ItemKey[]): Promise<void> {
     // One request per row keeps this simple; a purge deletes a few dozen rows a day at most.
     for (const key of itemKeys) await this.doc.send(new DeleteCommand({ TableName: this.table, Key: key }));

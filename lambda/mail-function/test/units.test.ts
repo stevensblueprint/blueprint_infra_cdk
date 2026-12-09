@@ -277,11 +277,25 @@ describe("quoted history: Outlook, titles and excerpts", () => {
       '<img src="https://mail.example.org/other/p.gif">',
       '<img src="https://mail.example.org.evil.example/brand/x.png">',
       '<img src="https://mail.example.org/brand/../api/me">',
+      '<img src="https://mail.example.org/brand/%2e%2e/api/me">',
+      '<img src="https://mail.example.org/brand/.%2e/api/me">',
+      '<img src="https://mail.example.org/brand/.&#9;./api/me">',
+      '<img src="https://mail.example.org/brand/.\\./api/me">',
+      '<img src="https://mail.example.org/brand/sub/x.png">',
+      '<img src="https://mail.example.org/brand/wordmark.png?track=1">',
+      '<img src="https://mail.example.org/brand/wordmark.png#f">',
+      '<img src="https://mail.example.org/brand/">',
+      '<img src="https://mail.example.org/brand/x.svg">',
+      '<img src="https://user@mail.example.org/brand/x.png">',
+      '<img src="https://mail.example.org:8443/brand/x.png">',
       '<img src="https://tracker.example.com/pixel.gif">',
     ]) {
       expect(sanitizeEmailHtml(other, own)).toEqual({ html: "", remoteContentBlocked: true });
     }
     expect(sanitizeEmailHtml(wordmark)).toEqual({ html: '<a href="https://example.org" rel="noopener noreferrer nofollow"></a>', remoteContentBlocked: true });
+    // The 3x file the signature uses, and an origin given without the folder's trailing slash keeps nothing.
+    expect(sanitizeEmailHtml('<img src="https://mail.example.org/brand/wordmark-blue@3x.png">', own).html).toBe('<img src="https://mail.example.org/brand/wordmark-blue@3x.png" />');
+    expect(sanitizeEmailHtml('<img src="https://mail.example.org/brandx.png">', { ownImages: "https://mail.example.org/brand" }).html).toBe("");
   });
 
   it("an excerpt cuts at a wrapped attribution, an Original Message line or a trailing quote, and nowhere else", () => {

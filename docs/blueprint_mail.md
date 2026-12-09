@@ -243,7 +243,7 @@ Lists query one index partition, newest activity first, and may read several bat
 | `gsi2` | `gsi2pk` = `ALL` | Every mailbox, every status | All mailboxes: All, Unread, Sent |
 | `gsi3` | `gsi3pk` = `ALL#<status>` | Every mailbox, one status | All mailboxes: Needs response, Resolved |
 
-A conversation in Trash moves to other partitions of the same indexes: `gsi1pk` = `TRASH#MB#<mailboxId>` (one mailbox's Trash), `gsi2pk` = `TRASH` (Trash for all mailboxes) and `gsi3pk` = `TRASH#<status>`, which nothing lists. So no inbox view ever reads a trashed conversation, and Trash is read like any other view.
+A conversation in Trash moves to other partitions of the same indexes: `gsi1pk` = `TRASH#MB#<mailboxId>` (one mailbox's Trash), `gsi2pk` = `TRASH` (Trash for all mailboxes) and `gsi3pk` = `TRASH#<status>`, which nothing lists. So no inbox view ever reads a trashed conversation, and Trash is read like any other view. A conversation being purged has only `gsi2pk` = `PURGING`, and a purged one is in no index (see "Trash").
 
 All three sort on `activityKey` = `<lastActivityAt>#<conversationId>#<mailboxId>`, so ties break by conversation ID, then mailbox. `lambda/mail-function/table-indexes.json` is the shared definition: DynamoDB Local is created from it and `test/email-stack.test.ts` checks the CDK table against it. `ALL` and `ALL#<status>` are single partitions on purpose: a few SES mailboxes and a small E-Board write far below one conversation per second, and one partition takes 1,000 writes and 3,000 reads per second. Revisit if a high-volume mailbox (a busy Gmail account) is ever added.
 
@@ -253,13 +253,17 @@ When a view or search is narrower than its partition, the API filters while read
 
 A member can move a conversation to Trash (`POST .../trash`). It leaves every inbox view and shows only in the Trash view, where anyone can open it and restore it (`POST .../restore`) with the status it had. Both need the conversation's current `version` and add an entry to its history. New inbound mail restores a trashed conversation (it lands in Needs response as usual), and so does replying from Trash; mail copied in by the historical import does not.
 
-`purge-trash` runs daily and deletes every conversation trashed more than 30 days before the run: its rows in the table, its parsed bodies and sent copies in the app bucket, and its Message-ID index rows (so a later reply starts a new conversation). It reads the conversation, then deletes the conversation row only if it is still in Trash at that version, so a conversation restored or changed in between is kept. Every change to a conversation's rows bumps its version, so the rows it read are all of them. What it does not delete:
+`purge-trash` runs daily and deletes every conversation trashed more than 30 days before the run. Each step can be repeated, so a run that stops halfway is finished by the next one:
+
+1. The conversation row becomes a tombstone: its content (subject, participants, snippet, search text) is removed and it moves to the `PURGING` index partition. This write is conditional on the version the purge read, so a conversation restored or changed in between is kept. From then on the API answers 404 for it, and no write can change it: new mail that threads to it starts a new conversation.
+2. Its other rows (messages, history) are deleted, with its parsed bodies and sent copies in the app bucket, its Message-ID index rows, and the content kept on its send attempts (the draft and recipients; the attempt keeps its key and status, so a late SES event still finds it but records nothing). The partition is read again until it is empty, which catches a row written while the tombstone went in.
+3. The tombstone leaves `PURGING`. It stays in the table for good, holding only IDs and dates, so the conversation ID is never reused.
+
+Each run first finishes the conversations left in `PURGING`. One conversation failing does not stop the others; the run then fails, which alarms (`purge-trash` errors). What it does not delete:
 
 - The received email in the inbound bucket. Mail only reads that bucket; it is the archive the email forwarder writes and the import reads.
-- The ingest marker, so a redelivery or a rerun of the import does not bring the conversation back.
-- Older object versions: the app bucket is versioned, and the `expire-noncurrent-versions` lifecycle rule removes a deleted body 30 days later.
-
-A failed run alarms (`purge-trash` errors), and the next day's run retries anything left.
+- The ingest marker, so a redelivery or a rerun of the import does not bring the conversation back, and the provider index and outbox rows of its sends (IDs only).
+- Older object versions: the app bucket is versioned, and the `expire-noncurrent-versions` lifecycle rule removes a deleted body 30 days later. Point-in-time recovery keeps table backups for 35 days.
 
 ## Local development
 

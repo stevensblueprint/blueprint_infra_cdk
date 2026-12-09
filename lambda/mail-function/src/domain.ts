@@ -34,6 +34,14 @@ export interface ConversationRecord {
   createdAt: string;
   /** Set while the conversation is in Trash (see `ConversationSummary.trashedAt`). */
   trashedAt?: string;
+  /**
+   * Set when the purge started deleting the conversation. From then on the row is an empty tombstone:
+   * no content, in no view, and never written to again, so a reply to a purged conversation starts a
+   * new one instead of bringing this one back.
+   */
+  purgedAt?: string;
+  /** The purge finished: every other row and stored object of the conversation is gone. */
+  purgeDone?: boolean;
 }
 
 export interface BlobRef {

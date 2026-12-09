@@ -111,6 +111,29 @@ const OUTLOOK_REPLY_HEADER = "divRplyFwdMsg";
 /** Elements whose text is never part of the message: sanitize-html's defaults plus the document title. */
 const NON_TEXT_TAGS = ["script", "style", "textarea", "option", "xmp", "title"];
 
+/** One raster image file name, such as wordmark-blue@3x.png. */
+const OWN_IMAGE_FILE = /^[\w@-]+(?:\.[\w@-]+)*\.(?:png|jpe?g|gif|webp)$/i;
+
+/**
+ * Whether `src` is an image file directly inside the `base` folder (https, same origin). `src` must be
+ * written exactly as the URL parser would write it, so nothing in it (an encoded or tab-split "..", a
+ * backslash) can resolve elsewhere in a browser, and it carries no query or fragment.
+ */
+function isOwnImageUrl(src: string | undefined, base: string | undefined): boolean {
+  if (!src || !base) return false;
+  let b: URL;
+  let u: URL;
+  try {
+    b = new URL(base);
+    u = new URL(src);
+  } catch {
+    return false;
+  }
+  if (b.protocol !== "https:" || !b.pathname.endsWith("/") || u.protocol !== "https:" || u.origin !== b.origin) return false;
+  if (u.href !== src || u.username || u.password || u.search || u.hash || !u.pathname.startsWith(b.pathname)) return false;
+  return OWN_IMAGE_FILE.test(u.pathname.slice(b.pathname.length));
+}
+
 /**
  * `ownImages` is a URL prefix for images this app put in its own sent mail (the signature wordmark).
  * They stay in the display copy and don't count as blocked: the web app's message frame allows
@@ -118,7 +141,7 @@ const NON_TEXT_TAGS = ["script", "style", "textarea", "option", "xmp", "title"];
  */
 export function sanitizeEmailHtml(html: string, { ownImages }: { ownImages?: string } = {}): { html: string; remoteContentBlocked: boolean } {
   let remoteContentBlocked = false;
-  const isOwnImage = (src: string | undefined) => Boolean(ownImages && src?.startsWith(ownImages) && !src.includes(".."));
+  const isOwnImage = (src: string | undefined) => isOwnImageUrl(src, ownImages);
   const clean = sanitizeHtml(html, {
     allowedTags: sanitizeHtml.defaults.allowedTags.concat(["img", "center", "font", "u", "s", "small", "big"]),
     allowedAttributes: {

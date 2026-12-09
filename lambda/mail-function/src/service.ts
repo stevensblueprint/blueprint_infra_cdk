@@ -97,6 +97,33 @@ const LIST_READ_PAGE = 100;
 /** Days a conversation stays in Trash before `purgeTrash` deletes it. */
 export const TRASH_RETENTION_DAYS = 30;
 
+/** A write to a conversation the purge has started deleting (see `ConversationRecord.purgedAt`). */
+class ConversationGone extends Error {}
+
+/** The conversation, unless it is missing or purged: a purged one reads as not found everywhere. */
+const live = (c: ConversationRecord | undefined) => (c && !c.purgedAt ? c : undefined);
+
+/** What is left of a purged conversation: its IDs and dates, none of its content. */
+function tombstoneOf(c: ConversationRecord, purgedAt: string): ConversationRecord {
+  return {
+    mailboxId: c.mailboxId,
+    id: c.id,
+    subject: "",
+    participants: [],
+    snippet: "",
+    lastActivityAt: c.lastActivityAt,
+    lastDirection: c.lastDirection,
+    messageCount: 0,
+    status: c.status,
+    unread: false,
+    version: c.version + 1,
+    flags: [],
+    searchText: "",
+    createdAt: c.createdAt,
+    purgedAt,
+  };
+}
+
 function encodeListCursor(partition: string, before: string): string {
   return Buffer.from(JSON.stringify({ p: partition, b: before })).toString("base64url");
 }
@@ -489,7 +516,7 @@ export class MailService {
     const mailbox = this.mailboxFor(mailboxId);
     if (!ID_PATTERN.test(conversationId)) throw notFound();
     const found = await this.d.store.getConversationWithItems(mailboxId, conversationId);
-    if (!found) throw notFound();
+    if (!found || found.conversation.purgedAt) throw notFound();
     return { mailbox, ...found };
   }
 
@@ -651,7 +678,7 @@ export class MailService {
   ): Promise<ConversationSummary> {
     this.mailboxFor(mailboxId);
     if (!ID_PATTERN.test(conversationId)) throw notFound();
-    const current = await this.d.store.getConversation(mailboxId, conversationId);
+    const current = live(await this.d.store.getConversation(mailboxId, conversationId));
     if (!current) throw notFound();
     if (current.version !== expectedVersion) {
       throw new AppError("conflict", "This conversation changed since you loaded it.", this.toSummary(current));
@@ -663,8 +690,9 @@ export class MailService {
       await this.d.store.transact([conversationPut(next, current.version), auditPut(decided.audit)]);
     } catch (err) {
       if (err instanceof ConditionFailed) {
-        const latest = await this.d.store.getConversation(mailboxId, conversationId);
-        throw new AppError("conflict", "Someone else changed this conversation at the same time.", latest ? this.toSummary(latest) : undefined);
+        const latest = live(await this.d.store.getConversation(mailboxId, conversationId));
+        if (!latest) throw notFound();
+        throw new AppError("conflict", "Someone else changed this conversation at the same time.", this.toSummary(latest));
       }
       throw err;
     }
@@ -698,44 +726,103 @@ export class MailService {
 
   /**
    * Deletes every conversation trashed more than TRASH_RETENTION_DAYS ago: its rows, its message
-   * bodies and its sent copies. Runs once a day. A conversation restored or changed meanwhile is kept
-   * (the conversation row is deleted only at the version read here). The original received email stays
-   * in the inbound bucket, which Mail only reads, and the ingest marker stays so a redelivery or a
-   * rerun of the historical import does not bring the conversation back.
+   * bodies, its sent copies and the content kept with its send attempts. Runs once a day, and first
+   * finishes any purge an earlier run started. One failed conversation does not stop the others; the
+   * run then throws, so the error alarm fires, and the next run finishes it.
+   *
+   * The original received email stays in the inbound bucket, which Mail only reads, and the ingest
+   * marker stays, so a redelivery or a rerun of the historical import does not bring it back.
    */
   async purgeTrash(): Promise<{ purged: number; kept: number }> {
     const cutoff = new Date(this.now().getTime() - TRASH_RETENTION_DAYS * 86_400_000).toISOString();
-    const due: ConversationRecord[] = [];
-    let before: string | undefined;
-    for (;;) {
-      const page = await this.d.store.queryActivity({ kind: "trash" }, before, 100);
-      for (const c of page.items) {
-        before = activityKey(c);
-        if (c.trashedAt && c.trashedAt <= cutoff) due.push(c);
-      }
-      if (page.exhausted || page.items.length === 0) break;
-    }
+    const started = await this.allIn({ kind: "purging" });
+    const due = (await this.allIn({ kind: "trash" })).filter((c) => c.trashedAt && c.trashedAt <= cutoff);
     let purged = 0;
-    for (const c of due) if (await this.purgeConversation(c.mailboxId, c.id, cutoff)) purged++;
-    return { purged, kept: due.length - purged };
+    let kept = 0;
+    let failed = 0;
+    for (const c of [...started, ...due]) {
+      try {
+        (await this.purgeConversation(c.mailboxId, c.id, cutoff)) ? purged++ : kept++;
+      } catch (err) {
+        failed++;
+        logger.error("trash purge failed for a conversation; the next run finishes it", { mailboxId: c.mailboxId, conversationId: c.id, error: errorInfo(err) });
+      }
+    }
+    if (failed > 0) throw new Error(`${failed} conversation purge(s) failed; ${purged} purged`);
+    return { purged, kept };
   }
 
-  private async purgeConversation(mailboxId: string, conversationId: string, cutoff: string): Promise<boolean> {
-    const found = await this.d.store.getConversationWithItems(mailboxId, conversationId);
-    if (!found?.conversation.trashedAt || found.conversation.trashedAt > cutoff) return false;
-    // Every change to a conversation's rows also bumps its version, so at this version the rows read
-    // above are all of them. Anything stored after this delete starts a new conversation.
-    if (!(await this.d.store.deleteTrashedConversation(mailboxId, conversationId, found.conversation.version))) return false;
-    const { appBucket } = this.d.config;
-    for (const m of found.messages) {
-      await this.d.blobs.delete(m.body);
-      if (m.raw.bucket === appBucket) await this.d.blobs.delete(m.raw);
+  private async allIn(partition: ActivityPartition): Promise<ConversationRecord[]> {
+    const all: ConversationRecord[] = [];
+    let before: string | undefined;
+    for (;;) {
+      const page = await this.d.store.queryActivity(partition, before, 100);
+      all.push(...page.items);
+      if (page.exhausted || page.items.length === 0) return all;
+      before = activityKey(page.items.at(-1)!);
     }
-    await this.d.store.deleteItems(found.rowKeys);
-    const ids = new Set(found.messages.flatMap((m) => [m.rfcMessageId, ...(m.inReplyTo ? [m.inReplyTo] : []), ...m.references]));
-    for (const id of ids) if (id) await this.d.store.deleteRfcIdIf(mailboxId, id, conversationId);
-    logger.info("purged trashed conversation", { mailboxId, conversationId, messages: found.messages.length });
+  }
+
+  /**
+   * Three steps, each safe to repeat. (1) The conversation row becomes an empty tombstone, only at the
+   * version read, so a conversation restored or changed meanwhile is kept; every later write to it
+   * fails (`ConversationGone`). (2) Its other rows, stored objects, Message-ID rows and send-attempt
+   * content are deleted, reading the partition again until it is empty, which also catches a row
+   * written while the tombstone went in. (3) The tombstone leaves the purging list. A run that stops
+   * after (1) leaves the tombstone listed, and the next run carries on from (2).
+   */
+  private async purgeConversation(mailboxId: string, conversationId: string, cutoff: string): Promise<boolean> {
+    let c = await this.d.store.getConversation(mailboxId, conversationId);
+    if (!c || c.purgeDone) return false;
+    if (!c.purgedAt) {
+      if (!c.trashedAt || c.trashedAt > cutoff) return false;
+      const tombstone = tombstoneOf(c, this.now().toISOString());
+      try {
+        await this.d.store.transact([conversationPut(tombstone, c.version)]);
+      } catch (err) {
+        if (err instanceof ConditionFailed) return false;
+        throw err;
+      }
+      c = tombstone;
+    }
+    let messages = 0;
+    for (let round = 0; ; round++) {
+      const found = await this.d.store.getConversationWithItems(mailboxId, conversationId);
+      if (!found || found.rowKeys.length === 0) break;
+      if (round === 5) throw new Error("rows keep appearing in a conversation being purged");
+      for (const m of found.messages) await this.purgeMessage(m);
+      await this.d.store.deleteItems(found.rowKeys);
+      messages += found.messages.length;
+    }
+    await this.d.store.transact([conversationPut({ ...c, purgeDone: true, version: c.version + 1 }, c.version)]);
+    logger.info("purged trashed conversation", { mailboxId, conversationId, messages });
     return true;
+  }
+
+  /** Everything stored for one message outside the conversation's rows. Safe to repeat. */
+  private async purgeMessage(m: MessageRecord): Promise<void> {
+    await this.d.blobs.delete(m.body);
+    if (m.raw.bucket === this.d.config.appBucket) await this.d.blobs.delete(m.raw);
+    const attempt = m.direction === "outbound" ? await this.attemptOf(m) : undefined;
+    const ids = new Set([m.rfcMessageId, m.inReplyTo, ...m.references, attempt?.draft?.localRfcMessageId]);
+    for (const id of ids) if (id) await this.d.store.deleteRfcIdIf(m.mailboxId, id, m.conversationId);
+    // The attempt keeps its key and status, so a repeated request or a late SES event still finds it,
+    // but not the message: without a draft, nothing records the message again (`applySesEvent`).
+    if (attempt?.draft) {
+      const { draft: _purged, ...rest } = attempt;
+      if (!(await this.d.store.putAttemptIf({ ...rest, recipients: [] }, attempt.status))) throw new Error("send attempt changed during purge");
+    }
+  }
+
+  /** The send attempt that produced an outbound message, found the way SES events find it. */
+  private async attemptOf(m: MessageRecord): Promise<SendAttemptRecord | undefined> {
+    const unknownKey = m.providerMessageId.startsWith("unknown:") ? m.providerMessageId.slice("unknown:".length) : undefined;
+    const pointer = unknownKey
+      ? m.sentBy && { actorSub: m.sentBy.sub, requestKey: unknownKey }
+      : await this.d.store.getProviderIndex(m.providerMessageId);
+    if (!pointer) return undefined;
+    const a = await this.d.store.getAttempt(pointer.actorSub, pointer.requestKey);
+    return a?.conversationId === m.conversationId && a.messageId === m.id ? a : undefined;
   }
 
   // Sending
@@ -833,7 +920,7 @@ export class MailService {
 
     let conversation: ConversationRecord | undefined;
     if (conversationId) {
-      conversation = await this.d.store.getConversation(mailbox.id, conversationId);
+      conversation = live(await this.d.store.getConversation(mailbox.id, conversationId));
       if (!conversation) throw notFound();
       if (kind === "reply" && req.expectedLatestMessageId !== undefined) await this.refuseIfNewer(actor, conversation, req);
     }
@@ -1043,7 +1130,7 @@ export class MailService {
     const auditDetail = !sent ? unknownDetail ?? UNKNOWN_SEND : `To ${message.to.map((a) => a.address).join(", ")}`;
     let rfcItems = [localRfcMessageId, ...(sesRfcId ? [sesRfcId] : [])].map((id) => rfcIndexPut(mailbox.id, id, message.conversationId, message.id));
     const current = async () => {
-      const c = await this.d.store.getConversation(mailbox.id, message.conversationId);
+      const c = live(await this.d.store.getConversation(mailbox.id, message.conversationId));
       return c ? this.toSummary(c) : this.placeholderSummary(attempt);
     };
     for (;;) {
@@ -1100,10 +1187,10 @@ export class MailService {
             lastDirection: "outbound" as const,
             status: sent && base.status !== "resolved" ? ("waiting" as const) : base.status,
             unread: false,
-            // Replying from Trash brings the conversation back.
-            trashedAt: undefined,
           }
         : {}),
+      // Replying from Trash brings the conversation back, even when the reply is not the newest activity.
+      trashedAt: undefined,
     };
     return { ...next, searchText: searchText(next, mailbox) };
   }
@@ -1131,7 +1218,7 @@ export class MailService {
     if (a.status === "pending" && !this.isStale(a)) {
       throw new AppError("send_in_progress", "This message is still being sent. Check its status in a moment.");
     }
-    const c = await this.d.store.getConversation(a.mailboxId, a.conversationId);
+    const c = live(await this.d.store.getConversation(a.mailboxId, a.conversationId));
     return { attempt: this.attemptView(a), conversation: c ? this.toSummary(c) : this.placeholderSummary(a) };
   }
 
@@ -1180,6 +1267,7 @@ export class MailService {
   ): Promise<ConversationSummary> {
     for (let attempt = 0; attempt < 6; attempt++) {
       const current = await this.d.store.getConversation(mailboxId, conversationId);
+      if (current?.purgedAt) throw new ConversationGone(`conversation ${conversationId} is purged`);
       const next = { ...mutate(current), version: (current?.version ?? 0) + 1 };
       try {
         await this.d.store.transact([...items, conversationPut(next, current?.version ?? 0), ...(audit ? [auditPut(audit(next))] : [])]);
@@ -1253,7 +1341,11 @@ export class MailService {
       if (conversationId) break;
     }
     if (reused) conversationId = known!.conversationId;
-    conversationId ??= known?.conversationId ?? newId(Date.parse(envelope.timestamp) || this.now().getTime());
+    conversationId ??= known?.conversationId;
+    // A purged conversation stays deleted: mail that threads to it starts a new one. (One purged while
+    // this message is filed makes the write below throw `ConversationGone`, and the SQS retry lands here.)
+    if (conversationId && (await store.getConversation(mailbox.id, conversationId))?.purgedAt) conversationId = undefined;
+    conversationId ??= newId(Date.parse(envelope.timestamp) || this.now().getTime());
 
     if (parsed.cut) logger.warn("inbound headers cut to their limits", { mailboxId: mailbox.id, sesMessageId: envelope.sesMessageId, fields: parsed.cut });
     const flags: MessageFlag[] = [];
@@ -1415,7 +1507,8 @@ export class MailService {
       // The status change, its provider index row and its failure audit entry are one write, so a retry
       // after a failed write finds nothing half done.
       const items = [attemptPut(updated, attempt.status), providerIndexPut(this.providerIndex(updated, providerId))];
-      if (["bounced", "complained", "rejected"].includes(merged)) {
+      // An attempt without a draft belongs to a purged conversation (`purgeMessage`): nothing is written there.
+      if (["bounced", "complained", "rejected"].includes(merged) && attempt.draft) {
         items.push(auditPut(this.audit({ mailboxId: attempt.mailboxId, id: attempt.conversationId }, "system", "send_failed", failureDetail(merged, detail))));
       }
       try {
@@ -1465,7 +1558,16 @@ export class MailService {
     const find = async () => (await this.d.store.getConversationWithItems(attempt.mailboxId, attempt.conversationId))?.messages.find((m) => m.id === attempt.messageId);
     let msg = await find();
     if (!msg) {
-      if ((await this.recordSent(attempt, "event")).recorded) return true;
+      let recorded: boolean;
+      try {
+        recorded = (await this.recordSent(attempt, "event")).recorded;
+      } catch (err) {
+        // Its conversation was purged while the send was in flight: there is nowhere to record it.
+        if (!(err instanceof ConversationGone)) throw err;
+        logger.warn("sent message not recorded: its conversation was purged", { mailboxId: attempt.mailboxId, conversationId: attempt.conversationId, requestKey: attempt.requestKey });
+        return false;
+      }
+      if (recorded) return true;
       // The api path recorded it meanwhile.
       msg = await find();
       if (!msg) throw new Error("sent message not found after it was recorded");
@@ -1483,7 +1585,7 @@ export class MailService {
     }
     if (wasUnconfirmed && SENT_STATUSES.has(attempt.status)) {
       const sentAt = msg.date;
-      const c = await this.d.store.getConversation(attempt.mailboxId, attempt.conversationId);
+      const c = live(await this.d.store.getConversation(attempt.mailboxId, attempt.conversationId));
       // Only while this message is still the latest activity: a newer inbound message still needs a response.
       if (c && c.status === "needs_response" && c.lastActivityAt <= sentAt) {
         await this.writeWithConversation(

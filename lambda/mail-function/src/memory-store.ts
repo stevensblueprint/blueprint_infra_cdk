@@ -204,14 +204,6 @@ export class MemoryMailStore implements MailStore {
     if (item?.unread === true && item.version === version) this.write({ ...item, ...key, unread: false });
   }
 
-  async deleteTrashedConversation(mailboxId: string, id: string, version: number): Promise<boolean> {
-    const key = keys.conversation(mailboxId, id);
-    const item = this.read(key);
-    if (!item || item.trashedAt === undefined || item.version !== version) return false;
-    this.remove(key);
-    return true;
-  }
-
   async deleteItems(itemKeys: ItemKey[]): Promise<void> {
     for (const key of itemKeys) this.remove(key);
   }
