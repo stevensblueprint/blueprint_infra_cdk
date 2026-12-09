@@ -1010,12 +1010,7 @@ describe("web app hosting", () => {
     expect(trust[0].Condition).toEqual({
       StringEquals: {
         "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
-      },
-      StringLike: {
-        "token.actions.githubusercontent.com:sub": [
-          `repo:${GITHUB_OWNER}/blueprint_mail:ref:refs/heads/main`,
-          `repo:${GITHUB_OWNER}@*/blueprint_mail@*:ref:refs/heads/main`,
-        ],
+        "token.actions.githubusercontent.com:sub": `repo:${GITHUB_OWNER}@96548587/blueprint_mail@1490402588:ref:refs/heads/main`,
       },
     });
     expect(role.ManagedPolicyArns).toBeUndefined();
