@@ -1252,7 +1252,8 @@ export class MailService {
           const next: ConversationRecord = {
             ...base,
             participants: participants.slice(0, MAX_PARTICIPANTS),
-            snippet: message.snippet,
+            // An older message filed late (an import, a delayed delivery) leaves the newest message's preview.
+            snippet: date >= base.lastActivityAt ? message.snippet : base.snippet,
             lastActivityAt: maxIso(base.lastActivityAt, date),
             lastDirection: date >= base.lastActivityAt ? "inbound" : base.lastDirection,
             messageCount: base.messageCount + 1,

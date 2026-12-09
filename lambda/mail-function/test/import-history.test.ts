@@ -58,6 +58,18 @@ describe("historical import envelope", () => {
     expect(envelopeFromStoredMail({ key: "emails/m5", lastModified: at, raw }, "emails/", accepted)?.verdicts).toMatchObject({ spam: "FAIL", dmarc: "FAIL" });
   });
 
+  it("trusts only the Received headers SES added on top, not relay or sender-written ones below", () => {
+    const forged = stored("for design@sitblueprint.com", "Received: by inbound-smtp.us-east-1.amazonaws.com for hello@sitblueprint.com; Thu, 02 Apr 2026 15:00:00 +0000");
+    expect(envelopeFromStoredMail({ key: "emails/m6", lastModified: at, raw: forged }, "emails/", accepted)).toBeUndefined();
+    const relayed = stored("for design@sitblueprint.com", "Received: from relay.example.org by mx.example.org for <hello@sitblueprint.com>; Thu, 02 Apr 2026 14:00:00 +0000");
+    expect(envelopeFromStoredMail({ key: "emails/m7", lastModified: at, raw: relayed }, "emails/", accepted)).toBeUndefined();
+  });
+
+  it("counts DKIM as passing when any signature passes, as SES does", () => {
+    const raw = stored("for hello@sitblueprint.com").replace(" dkim=pass header.i=@example.org;", " dkim=fail header.i=@list.example.com;\r\n dkim=pass header.i=@example.org;");
+    expect(envelopeFromStoredMail({ key: "emails/m8", lastModified: at, raw }, "emails/", accepted)?.verdicts.dkim).toBe("PASS");
+  });
+
   it("unfolds folded header lines", () => {
     expect(headerLines("A: one\r\n two\r\nB: three\r\n\r\nbody")).toEqual(["A: one two", "B: three"]);
   });

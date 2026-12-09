@@ -17,6 +17,8 @@ import type { ReceiptEnvelope } from "../src/domain.js";
 import { SES_MESSAGE_ID } from "../src/ids.js";
 
 const HEADER_BYTES = 64 * 1024;
+/** Pause between queued messages, so ingest files them roughly in order rather than all at once. */
+const SEND_GAP_MS = 1000;
 
 /** The header block of a raw message, with folded lines joined. */
 export function headerLines(raw: string): string[] {
@@ -30,18 +32,25 @@ function headerValues(lines: string[], name: string): string[] {
   return lines.filter((l) => l.toLowerCase().startsWith(prefix)).map((l) => l.slice(prefix.length).trim());
 }
 
-/** SES reports pass/fail as PASS/FAIL; anything else (none, permerror, neutral) as GRAY. */
-function sesStatus(result: string | undefined): string | undefined {
-  if (!result) return undefined;
-  const r = result.toLowerCase();
-  return r === "pass" ? "PASS" : r === "fail" ? "FAIL" : "GRAY";
+/**
+ * SES reports pass/fail as PASS/FAIL and anything else (none, permerror, neutral) as GRAY. With several
+ * results for one method (a message with more than one DKIM signature), any pass counts.
+ */
+function sesStatus(results: string[]): string | undefined {
+  if (results.length === 0) return undefined;
+  const r = results.map((x) => x.toLowerCase());
+  return r.includes("pass") ? "PASS" : r.includes("fail") ? "FAIL" : "GRAY";
 }
+
+/** SES's own inbound servers, which add the topmost Received headers when they accept a message. */
+const SES_RECEIVED = /\bby\s+inbound-smtp\.[a-z0-9-]+\.amazonaws\.com\b/i;
 
 /**
  * The envelope for a message SES stored at `key`, or undefined when the key is not an SES message id or
- * the message was not addressed to one of `accepted`. Recipients come from SES's own `Received: ... for`
- * headers (the envelope recipients), verdicts from the headers SES adds, and the timestamp from the time
- * the object was stored.
+ * the message was not addressed to one of `accepted`. Recipients come from the `for` clause of the
+ * Received headers SES added at the top of the message (the envelope recipients); Received headers
+ * below them were written by other servers or the sender and are ignored. Verdicts come from the headers SES adds, and the
+ * timestamp from the time the object was stored.
  */
 export function envelopeFromStoredMail(
   stored: { key: string; lastModified: Date; raw: string },
@@ -53,7 +62,11 @@ export function envelopeFromStoredMail(
   if (!SES_MESSAGE_ID.test(sesMessageId)) return undefined;
   const lines = headerLines(stored.raw);
   const recipients = new Set<string>();
-  for (const received of headerValues(lines, "Received")) {
+  // SES writes Return-Path, then its own Received header(s), then its verdict headers. Read only that
+  // leading run of SES Received headers; anything lower was written by another server or the sender.
+  for (const line of lines.slice(/^return-path:/i.test(lines[0] ?? "") ? 1 : 0)) {
+    if (!/^received:/i.test(line) || !SES_RECEIVED.test(line)) break;
+    const received = line.slice("received:".length);
     for (const m of received.matchAll(/\bfor\s+<?([^\s<>;]+@[^\s<>;]+)>?/gi)) {
       const address = m[1]!.toLowerCase();
       if (accepted.has(address)) recipients.add(address);
@@ -61,7 +74,7 @@ export function envelopeFromStoredMail(
   }
   if (recipients.size === 0) return undefined;
   const ses = headerValues(lines, "Authentication-Results").find((v) => /^amazonses\.com\b/i.test(v)) ?? "";
-  const result = (k: string) => sesStatus(new RegExp(`\\b${k}=(\\w+)`, "i").exec(ses)?.[1]);
+  const result = (k: string) => sesStatus([...ses.matchAll(new RegExp(`\\b${k}=(\\w+)`, "gi"))].map((m) => m[1]!));
   return {
     sesMessageId,
     recipients: [...recipients],
@@ -99,29 +112,39 @@ async function main(): Promise<void> {
   let skipped = 0;
   let queued = 0;
   let token: string | undefined;
+  const objects: { key: string; lastModified: Date; size: number }[] = [];
   do {
     const page = await s3.send(new ListObjectsV2Command({ Bucket: bucket, Prefix: values.prefix, ContinuationToken: token }));
     for (const obj of page.Contents ?? []) {
-      if (!obj.Key || !obj.LastModified) continue;
-      let res = await s3.send(new GetObjectCommand({ Bucket: bucket, Key: obj.Key, Range: `bytes=0-${HEADER_BYTES - 1}` }));
-      let raw = (await res.Body?.transformToString("latin1")) ?? "";
-      if (raw.search(/\r?\n\r?\n/) === -1 && (obj.Size ?? 0) > HEADER_BYTES) {
-        res = await s3.send(new GetObjectCommand({ Bucket: bucket, Key: obj.Key }));
-        raw = (await res.Body?.transformToString("latin1")) ?? "";
-      }
-      const envelope = envelopeFromStoredMail({ key: obj.Key, lastModified: obj.LastModified, raw }, values.prefix!, accepted);
-      if (!envelope) {
-        skipped++;
-        continue;
-      }
-      for (const r of envelope.recipients) counts.set(r, (counts.get(r) ?? 0) + 1);
-      if (values.send) {
-        await sqs.send(new SendMessageCommand({ QueueUrl: queueUrl, MessageBody: JSON.stringify(envelope) }));
-        queued++;
-      }
+      if (obj.Key && obj.LastModified) objects.push({ key: obj.Key, lastModified: obj.LastModified, size: obj.Size ?? 0 });
     }
     token = page.NextContinuationToken;
   } while (token);
+  // Oldest first, one at a time, so a reply is filed after the message it answers.
+  objects.sort((a, b) => a.lastModified.getTime() - b.lastModified.getTime());
+  for (const obj of objects) {
+    if (obj.size === 0 || !SES_MESSAGE_ID.test(obj.key.slice(values.prefix!.length))) {
+      skipped++;
+      continue;
+    }
+    let res = await s3.send(new GetObjectCommand({ Bucket: bucket, Key: obj.key, Range: `bytes=0-${HEADER_BYTES - 1}` }));
+    let raw = (await res.Body?.transformToString("latin1")) ?? "";
+    if (raw.search(/\r?\n\r?\n/) === -1 && obj.size > HEADER_BYTES) {
+      res = await s3.send(new GetObjectCommand({ Bucket: bucket, Key: obj.key }));
+      raw = (await res.Body?.transformToString("latin1")) ?? "";
+    }
+    const envelope = envelopeFromStoredMail({ key: obj.key, lastModified: obj.lastModified, raw }, values.prefix!, accepted);
+    if (!envelope) {
+      skipped++;
+      continue;
+    }
+    for (const r of envelope.recipients) counts.set(r, (counts.get(r) ?? 0) + 1);
+    if (values.send) {
+      await sqs.send(new SendMessageCommand({ QueueUrl: queueUrl, MessageBody: JSON.stringify(envelope) }));
+      queued++;
+      await new Promise((r) => setTimeout(r, SEND_GAP_MS));
+    }
+  }
   for (const [address, n] of [...counts].sort()) console.log(`${address}: ${n}`);
   console.log(`skipped (other recipients or not a message): ${skipped}`);
   console.log(values.send ? `queued: ${queued}` : "dry run: nothing queued (pass --send to queue)");

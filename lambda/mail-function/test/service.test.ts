@@ -490,6 +490,20 @@ describe("historical import (backfill)", () => {
     expect((await h.service.listConversations({ mailboxId: "hello" })).conversations[0]).toMatchObject({ id: live.id, status: "resolved", unread: false, messageCount: 3 });
   });
 
+  it("keeps the newest message's preview when an older message is imported into the conversation", async () => {
+    const h = await makeHarness();
+    await h.deliver(await mail({ from: "x@example.org", to: to("hello"), subject: "Event", text: "See you Tuesday" }), [to("hello")]);
+    const c = (await h.service.listConversations({ mailboxId: "hello" })).conversations[0]!;
+    const msgId = await firstMessageId(h, "hello", c.id);
+    await h.deliver(await mail({ from: "x@example.org", to: to("hello"), subject: "Re: Event", text: "Initial inquiry from March", inReplyTo: msgId }), [to("hello")], {
+      backfill: true,
+      timestamp: "2026-03-10T12:00:00.000Z",
+    });
+    const after = (await h.service.listConversations({ mailboxId: "hello" })).conversations[0]!;
+    expect(after).toMatchObject({ id: c.id, messageCount: 2, lastActivityAt: c.lastActivityAt });
+    expect(after.snippet).toContain("See you Tuesday");
+  });
+
   it("imports each received message once, so the import can be rerun", async () => {
     const h = await makeHarness();
     const raw = await mail({ from: "x@example.org", to: to("npo"), subject: "Partnership" });
