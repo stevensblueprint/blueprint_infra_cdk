@@ -342,6 +342,25 @@ describe("replying", () => {
     expect(detail).toMatchObject({ subject: "Sponsorship 2027", status: "waiting", messageCount: 1 });
     expect((await h.service.listConversations({ view: "sent" })).conversations.map((c) => c.id)).toEqual([res.conversation.id]);
   });
+
+  it("shows the sender's own signature wordmark as text, without the blocked-images notice", async () => {
+    const h = await makeHarness();
+    const wordmark = `<img src="${h.config.webBaseUrl}/brand/wordmark-blue@3x.png" width="94" height="19" alt="Stevens Blueprint">`;
+    const res = await h.service.compose(alice, { mailboxId: "sponsor", requestKey: key(), subject: "Hi", to: [{ address: "lead@company.example.org" }], cc: [], html: `<p>Hello</p><p>${wordmark}</p>` });
+    expect((await simpleParser(h.transport.calls[0]!.raw)).html).toContain(`${h.config.webBaseUrl}/brand/wordmark-blue@3x.png`); // recipients get the image
+    const m = (await h.service.getConversation("sponsor", res.conversation.id)).messages[0]!;
+    expect(m.html).toContain("<span>Stevens Blueprint</span>");
+    expect(m.remoteContentBlocked).toBe(false);
+  });
+
+  it("sends a file with no message text, as the composer allows", async () => {
+    const h = await makeHarness();
+    const attachments = [{ filename: "budget.csv", contentType: "text/csv", contentBase64: Buffer.from("a,b").toString("base64") }];
+    const res = await h.service.compose(alice, { mailboxId: "sponsor", requestKey: key(), subject: "Budget", to: [{ address: "lead@company.example.org" }], cc: [], html: "<p></p>", attachments });
+    expect(res.attempt.status).toBe("accepted");
+    expect((await simpleParser(h.transport.calls[0]!.raw)).attachments.map((a) => a.filename)).toEqual(["budget.csv"]);
+    await expectError(h.service.compose(alice, { mailboxId: "sponsor", requestKey: key(), subject: "Empty", to: [{ address: "lead@company.example.org" }], cc: [], html: "<p></p>" }), "invalid");
+  });
 });
 
 describe("status", () => {

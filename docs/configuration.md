@@ -31,6 +31,7 @@ A mailbox may set `"inboundStatus": "resolved"` when nobody answers its mail: ne
 | Variable | Required | Description | Example |
 | :--- | :--- | :--- | :--- |
 | `MAIL_SENDER_ORGANIZATION` | No | Organisation name in the From line of sent mail, after the member's name: `"Rosa Diaz (Stevens Blueprint)"`. Defaults to `Stevens Blueprint`. 1-64 characters, without control characters, quotes, angle brackets, parentheses, backslashes or `@,;:[]`. | `Stevens Blueprint` |
+| `MAIL_ALERT_EMAIL` | No, but recommended | Address subscribed to the `blueprint-mail-alerts` topic, which the seven mail alarms (dead-letter queues, a backed-up ingest queue, API and receipt errors) publish to. AWS emails it a confirmation link that must be clicked once. Without it the alarms still fire, but nobody is told. | `eboard@example.org` |
 
 ## WEBSITES JSON Structure
 

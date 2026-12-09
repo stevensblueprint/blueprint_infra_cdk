@@ -686,9 +686,10 @@ export class MailService {
     if (new Set([...to, ...cc].map((a) => a.address)).size > MAX_RECIPIENTS) throw invalid(`At most ${MAX_RECIPIENTS} recipients.`);
     if (req.html.length > MAX_COMPOSED_HTML) throw invalid("The message is too long.");
     const body = composeBody(req.html);
-    if (isBlank(body)) throw invalid("The message is empty.");
-    if (body.text.length > MAX_TEXT) throw invalid("The message is too long.");
     const list = req.attachments ?? [];
+    // A file alone is a message, as the composer allows ("Write a message or attach a file.").
+    if (isBlank(body) && list.length === 0) throw invalid("The message is empty.");
+    if (body.text.length > MAX_TEXT) throw invalid("The message is too long.");
     if (list.length > MAX_ATTACHMENTS) throw invalid(`At most ${MAX_ATTACHMENTS} attachments.`);
     let total = 0;
     const attachments = list.map((a, i) => {
@@ -836,7 +837,7 @@ export class MailService {
       const rawRef = { bucket: this.d.config.appBucket, key: `sent/${mailbox.id}/${messageId}.eml` };
       const bodyRef = { bucket: this.d.config.appBucket, key: `bodies/${mailbox.id}/${messageId}.json` };
       await this.d.blobs.put(rawRef, raw, "message/rfc822");
-      const display = sanitizeEmailHtml(body.html);
+      const display = sanitizeEmailHtml(body.html, { ownImages: `${this.d.config.webBaseUrl}/brand/` });
       await this.d.blobs.put(
         bodyRef,
         JSON.stringify({ text: body.text, html: display.html, remoteContentBlocked: display.remoteContentBlocked } satisfies StoredBody),

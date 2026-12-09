@@ -265,6 +265,19 @@ describe("quoted history: Outlook, titles and excerpts", () => {
     expect(sanitizeEmailHtml('<xmp><img src="x" onerror="alert(1)"></xmp><p>ok</p>').html).toBe("<p>ok</p>");
   });
 
+  it("shows this app's own signature image as its alt text, without the blocked-images notice", () => {
+    const own = { ownImages: "https://mail.example.org/brand/" };
+    const wordmark = '<a href="https://example.org"><img src="https://mail.example.org/brand/wordmark.png" alt="Example Org" style="font-weight:600"></a>';
+    expect(sanitizeEmailHtml(wordmark, own)).toEqual({
+      html: '<a href="https://example.org" rel="noopener noreferrer nofollow"><span style="font-weight:600">Example Org</span></a>',
+      remoteContentBlocked: false,
+    });
+    // Anything else is still remote content, and without the option the wordmark is too.
+    expect(sanitizeEmailHtml('<img src="https://mail.example.org/other/p.gif">', own).remoteContentBlocked).toBe(true);
+    expect(sanitizeEmailHtml('<img src="https://mail.example.org.evil.example/brand/x.png">', own).remoteContentBlocked).toBe(true);
+    expect(sanitizeEmailHtml(wordmark).remoteContentBlocked).toBe(true);
+  });
+
   it("an excerpt cuts at a wrapped attribution, an Original Message line or a trailing quote, and nowhere else", () => {
     expect(excerptOf("Yes.\n\nOn Mon, Dec 7, 2026 at 3:12 PM Pat Lee <pat@example.org>\nwrote:\n\n> old")).toBe("Yes.");
     expect(excerptOf("Yes.\n\n-----Original Message-----\nFrom: Pat\nold")).toBe("Yes.");

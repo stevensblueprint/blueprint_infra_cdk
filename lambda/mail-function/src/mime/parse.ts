@@ -111,8 +111,14 @@ const OUTLOOK_REPLY_HEADER = "divRplyFwdMsg";
 /** Elements whose text is never part of the message: sanitize-html's defaults plus the document title. */
 const NON_TEXT_TAGS = ["script", "style", "textarea", "option", "xmp", "title"];
 
-export function sanitizeEmailHtml(html: string): { html: string; remoteContentBlocked: boolean } {
+/**
+ * `ownImages` is a URL prefix for images this app put in its own sent mail (the signature wordmark).
+ * The display copy can't load them either, so they show their alt text and don't count as blocked.
+ */
+export function sanitizeEmailHtml(html: string, { ownImages }: { ownImages?: string } = {}): { html: string; remoteContentBlocked: boolean } {
   let remoteContentBlocked = false;
+  // The filter below still sees a replaced image's original tag, so it knows them by their attributes.
+  const ownImageSpans = new WeakSet<object>();
   const clean = sanitizeHtml(html, {
     allowedTags: sanitizeHtml.defaults.allowedTags.concat(["img", "center", "font", "u", "s", "small", "big"]),
     allowedAttributes: {
@@ -134,9 +140,15 @@ export function sanitizeEmailHtml(html: string): { html: string; remoteContentBl
     disallowedTagsMode: "discard",
     nonTextTags: NON_TEXT_TAGS,
     // Runs after attribute filtering, so non-data image sources are already gone here.
-    exclusiveFilter: (frame) => frame.tag === "img" && !RASTER_DATA_IMAGE.test(frame.attribs.src ?? ""),
+    exclusiveFilter: (frame) =>
+      frame.tag === "img" && !ownImageSpans.has(frame.attribs) && !RASTER_DATA_IMAGE.test(frame.attribs.src ?? ""),
     transformTags: {
       img: (tagName, attribs) => {
+        if (ownImages && attribs.src?.startsWith(ownImages)) {
+          const span: Record<string, string> = attribs.style ? { style: attribs.style } : {};
+          ownImageSpans.add(span);
+          return { tagName: "span", attribs: span, text: attribs.alt ?? "" };
+        }
         // Only a network load counts as remote content. Inline `cid:` images are dropped from the display
         // too, but they were part of the message: they stay downloadable as inline attachments.
         if (REMOTE.test(attribs.src ?? "")) remoteContentBlocked = true;
@@ -144,6 +156,7 @@ export function sanitizeEmailHtml(html: string): { html: string; remoteContentBl
       },
       a: (tagName, attribs) => ({ tagName, attribs: { ...attribs, rel: "noopener noreferrer nofollow" } }),
       "*": (tagName, attribs) => {
+        if (ownImageSpans.has(attribs)) return { tagName, attribs }; // its style is still filtered by allowedStyles
         // Classes are dropped, so quoted history (Gmail, Yahoo, Proton, Apple Mail) is marked with
         // data-quoted instead; the web app collapses it behind "Show quoted text".
         const quoted = QUOTE_CLASS.test(attribs.class ?? "") || (tagName === "blockquote" && attribs.type === "cite");
