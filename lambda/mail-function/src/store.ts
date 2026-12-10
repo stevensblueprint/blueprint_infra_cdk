@@ -130,14 +130,15 @@ export function conversationItem(c: ConversationRecord): Record<string, unknown>
 /**
  * One conditional write. Built by the functions below and applied with `MailStore.transact`, which
  * writes every op or none. `ifAbsent`: the item must not exist. `ifVersion`: its `version` must equal
- * the value. `ifAbsentOrRef`: missing, or an RFC row of kind "ref". `ifStatus`: its `status` must equal.
+ * the value. `ifAbsentOrRef`: missing, or an RFC row of kind "ref". `ifStatus`: its `status` must equal,
+ * and its `updatedAt` too when given (the copy the write is based on is still the stored one).
  */
 export type Condition =
   | { kind: "none" }
   | { kind: "ifAbsent" }
   | { kind: "ifVersion"; version: number }
   | { kind: "ifAbsentOrRef" }
-  | { kind: "ifStatus"; status: string };
+  | { kind: "ifStatus"; status: string; updatedAt?: string };
 
 export interface WriteOp {
   readonly item: Record<string, unknown> & ItemKey;
@@ -181,10 +182,11 @@ export function ingestMarkerPut(mailboxId: string, sesMessageId: string, convers
 }
 
 /** `expect` is the status the stored attempt must have, or "absent" for a new attempt. */
-export function attemptPut(a: SendAttemptRecord, expect: "absent" | SendAttemptRecord["status"]): WriteOp {
+/** `readAt`: also require the stored `updatedAt` the caller read, so no other write landed in between. */
+export function attemptPut(a: SendAttemptRecord, expect: "absent" | SendAttemptRecord["status"], readAt?: string): WriteOp {
   return {
     item: { ...keys.attempt(a.actorSub, a.requestKey), type: "attempt", ...a },
-    condition: expect === "absent" ? { kind: "ifAbsent" } : { kind: "ifStatus", status: expect },
+    condition: expect === "absent" ? { kind: "ifAbsent" } : { kind: "ifStatus", status: expect, ...(readAt ? { updatedAt: readAt } : {}) },
   };
 }
 
@@ -291,7 +293,7 @@ export interface MailStore {
 
   getOutbox(messageId: string): Promise<OutboxPointer | undefined>;
   /** Conditional attempt write; returns false when the stored attempt is not in the expected state. */
-  putAttemptIf(a: SendAttemptRecord, expect: "absent" | SendAttemptRecord["status"]): Promise<boolean>;
+  putAttemptIf(a: SendAttemptRecord, expect: "absent" | SendAttemptRecord["status"], readAt?: string): Promise<boolean>;
   getAttempt(sub: string, key: string): Promise<SendAttemptRecord | undefined>;
   getProviderIndex(providerMessageId: string): Promise<ProviderMessageIndex | undefined>;
 

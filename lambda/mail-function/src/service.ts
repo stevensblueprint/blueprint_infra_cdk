@@ -803,14 +803,18 @@ export class MailService {
   private async purgeMessage(m: MessageRecord): Promise<void> {
     await this.d.blobs.delete(m.body);
     if (m.raw.bucket === this.d.config.appBucket) await this.d.blobs.delete(m.raw);
-    const attempt = m.direction === "outbound" ? await this.attemptOf(m) : undefined;
+    let attempt = m.direction === "outbound" ? await this.attemptOf(m) : undefined;
     const ids = new Set([m.rfcMessageId, m.inReplyTo, ...m.references, attempt?.draft?.localRfcMessageId]);
     for (const id of ids) if (id) await this.d.store.deleteRfcIdIf(m.mailboxId, id, m.conversationId);
     // The attempt keeps its key and status, so a repeated request or a late SES event still finds it,
-    // but not the message: without a draft, nothing records the message again (`applySesEvent`).
-    if (attempt?.draft) {
+    // but not the message: without a draft, nothing records the message again (`applySesEvent`). Both
+    // writes are conditional on the copy they read, so neither can put back what the other changed.
+    for (let tries = 0; attempt?.draft; tries++) {
+      if (tries === 3) throw new Error("send attempt keeps changing during purge");
       const { draft: _purged, ...rest } = attempt;
-      if (!(await this.d.store.putAttemptIf({ ...rest, recipients: [] }, attempt.status))) throw new Error("send attempt changed during purge");
+      const stripped = { ...rest, recipients: [], updatedAt: this.now().toISOString() };
+      if (await this.d.store.putAttemptIf(stripped, attempt.status, attempt.updatedAt)) break;
+      attempt = await this.attemptOf(m);
     }
   }
 
@@ -1506,7 +1510,8 @@ export class MailService {
       if (merged !== "unknown") delete updated.error;
       // The status change, its provider index row and its failure audit entry are one write, so a retry
       // after a failed write finds nothing half done.
-      const items = [attemptPut(updated, attempt.status), providerIndexPut(this.providerIndex(updated, providerId))];
+      // Conditional on the copy read here, so a purge that stripped the attempt meanwhile is not undone.
+      const items = [attemptPut(updated, attempt.status, attempt.updatedAt), providerIndexPut(this.providerIndex(updated, providerId))];
       // An attempt without a draft belongs to a purged conversation (`purgeMessage`): nothing is written there.
       if (["bounced", "complained", "rejected"].includes(merged) && attempt.draft) {
         items.push(auditPut(this.audit({ mailboxId: attempt.mailboxId, id: attempt.conversationId }, "system", "send_failed", failureDetail(merged, detail))));

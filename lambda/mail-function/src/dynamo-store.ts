@@ -54,7 +54,13 @@ function conditionParams(c: Condition): ConditionParams {
     case "ifAbsentOrRef":
       return { ConditionExpression: "attribute_not_exists(pk) OR #k = :ref", ExpressionAttributeNames: { "#k": "kind" }, ExpressionAttributeValues: { ":ref": "ref" } };
     case "ifStatus":
-      return { ConditionExpression: "#s = :e", ExpressionAttributeNames: { "#s": "status" }, ExpressionAttributeValues: { ":e": c.status } };
+      return c.updatedAt === undefined
+        ? { ConditionExpression: "#s = :e", ExpressionAttributeNames: { "#s": "status" }, ExpressionAttributeValues: { ":e": c.status } }
+        : {
+            ConditionExpression: "#s = :e AND updatedAt = :u",
+            ExpressionAttributeNames: { "#s": "status" },
+            ExpressionAttributeValues: { ":e": c.status, ":u": c.updatedAt },
+          };
   }
 }
 
@@ -240,9 +246,9 @@ export class DynamoMailStore implements MailStore {
     return recordOf<OutboxPointer>(await this.get(keys.outbox(messageId)));
   }
 
-  async putAttemptIf(a: SendAttemptRecord, expect: "absent" | SendAttemptRecord["status"]): Promise<boolean> {
+  async putAttemptIf(a: SendAttemptRecord, expect: "absent" | SendAttemptRecord["status"], readAt?: string): Promise<boolean> {
     try {
-      await this.transact([attemptPut(a, expect)]);
+      await this.transact([attemptPut(a, expect, readAt)]);
       return true;
     } catch (err) {
       if (err instanceof ConditionFailed) return false;

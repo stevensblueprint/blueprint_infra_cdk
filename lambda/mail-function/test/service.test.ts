@@ -663,6 +663,36 @@ describe("trash", () => {
     expect(await h.service.purgeTrash()).toEqual({ purged: 0, kept: 0 });
   });
 
+  it("never lets a late SES event read before the purge put back what the purge deleted", async () => {
+    const h = await makeHarness();
+    const c = await deliverOne(h, "hello", "Complaint race");
+    const replyKey = key();
+    await h.service.reply(alice, "hello", c.id, { requestKey: replyKey, to: [{ address: "pat@example.org" }], cc: [], html: "Sent" });
+    const providerId = h.transport.providerIds.at(-1)!;
+    const now = (await h.service.listConversations({ mailboxId: "hello" })).conversations[0]!;
+    await h.service.trash(alice, "hello", c.id, { expectedVersion: now.version });
+    h.clock.now = new Date(h.clock.now.getTime() + 31 * DAY);
+    // The event reads the attempt (with its draft), then the whole purge runs before it writes.
+    const read = h.store.getAttempt.bind(h.store);
+    let raced = false;
+    h.store.getAttempt = async (sub, k) => {
+      const a = await read(sub, k);
+      if (!raced) {
+        raced = true;
+        expect(await h.service.purgeTrash()).toEqual({ purged: 1, kept: 0 });
+      }
+      return a;
+    };
+    const complaint = { eventType: "Complaint", complaint: {}, mail: { messageId: providerId } } as SesEventDetail;
+    await expect(h.service.applySesEvent(complaint)).rejects.toThrow("send attempt changed concurrently");
+    expect((await read(alice.sub, replyKey))!.draft).toBeUndefined();
+    // Its retry reads the stripped attempt: the status moves, nothing is written to the conversation.
+    expect(await h.service.applySesEvent(complaint)).toBe("updated");
+    expect(await read(alice.sub, replyKey)).toMatchObject({ status: "complained", recipients: [] });
+    expect((await read(alice.sub, replyKey))!.draft).toBeUndefined();
+    expect((await h.store.getConversationWithItems("hello", c.id))!.rowKeys).toEqual([]);
+  });
+
   it("files a reply to a purged sent message, and a late SES event for it, without bringing the conversation back", async () => {
     const h = await makeHarness();
     const c = await deliverOne(h, "hello", "Purged send");

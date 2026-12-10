@@ -279,6 +279,18 @@ describe("send attempts", () => {
     expect(await store.getAttempt("sub-bob", a.requestKey)).toBeUndefined();
   });
 
+  it("with the updatedAt it read, moves an attempt only if no other write landed since", async () => {
+    const store = await makeStore();
+    const a = attempt({ status: "delivered", updatedAt: "2026-12-01T10:00:00.000Z" });
+    await store.putAttemptIf(a, "absent");
+    const b = { ...a, recipients: [], updatedAt: "2026-12-31T08:00:00.000Z" };
+    expect(await store.putAttemptIf(b, "delivered", a.updatedAt)).toBe(true);
+    // A writer that read `a` before that write: same status, older copy.
+    expect(await store.putAttemptIf({ ...a, status: "complained" }, "delivered", a.updatedAt)).toBe(false);
+    expect(await rejection(store.transact([attemptPut({ ...a, status: "complained" }, "delivered", a.updatedAt)]))).toBeInstanceOf(ConditionFailed);
+    expect(await store.getAttempt("sub-alice", a.requestKey)).toEqual(b);
+  });
+
   it("lets exactly one of two concurrent claims of a request key win", async () => {
     const store = await makeStore();
     const results = await Promise.all([store.putAttemptIf(attempt(), "absent"), store.putAttemptIf(attempt({ payloadHash: "other" }), "absent")]);

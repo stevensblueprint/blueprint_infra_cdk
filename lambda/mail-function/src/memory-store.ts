@@ -64,7 +64,7 @@ function holds(c: Condition, existing: Item | undefined): boolean {
     case "ifAbsentOrRef":
       return !existing || existing.kind === "ref";
     case "ifStatus":
-      return existing?.status === c.status;
+      return existing?.status === c.status && (c.updatedAt === undefined || existing.updatedAt === c.updatedAt);
   }
 }
 
@@ -219,9 +219,9 @@ export class MemoryMailStore implements MailStore {
     return recordOf<OutboxPointer>(this.read(keys.outbox(messageId)));
   }
 
-  async putAttemptIf(a: SendAttemptRecord, expect: "absent" | SendAttemptRecord["status"]): Promise<boolean> {
+  async putAttemptIf(a: SendAttemptRecord, expect: "absent" | SendAttemptRecord["status"], readAt?: string): Promise<boolean> {
     try {
-      this.putOne(attemptPut(a, expect));
+      this.putOne(attemptPut(a, expect, readAt));
       return true;
     } catch (err) {
       if (err instanceof ConditionFailed) return false;
