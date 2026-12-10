@@ -156,7 +156,8 @@ describe("replying", () => {
 
     expect(h.transport.calls).toHaveLength(1);
     const call = h.transport.calls[0]!;
-    expect(call.from).toBe("hello@sitblueprint.com");
+    // SES replaces the delivered From header with this value, so it carries the display name too.
+    expect(call.from).toBe('"Alice Ng (Stevens Blueprint)" <hello@sitblueprint.com>');
     expect(call.recipients).toEqual(["grants@partner.example.org"]);
     const sent = await simpleParser(call.raw);
     expect(sent.from?.text).toBe('"Alice Ng (Stevens Blueprint)" <hello@sitblueprint.com>');
@@ -1282,7 +1283,7 @@ describe("rich text replies", () => {
     expect((await h.service.getConversation("design", c!.id)).replyDefaults.from).toEqual({ address: "design@sitblueprint.com", name: "Stevens Blueprint" });
     await h.service.reply(rosa, "design", c!.id, { requestKey: key(), to: [{ address: "pat@partner.example.org" }], cc: [], html: "<p>Hi</p>" });
     expect((await simpleParser(h.transport.calls[0]!.raw)).from?.text).toBe('"Rosa Diaz (Stevens Blueprint)" <design@sitblueprint.com>');
-    expect(h.transport.calls[0]!.from).toBe("design@sitblueprint.com");
+    expect(h.transport.calls[0]!.from).toBe('"Rosa Diaz (Stevens Blueprint)" <design@sitblueprint.com>');
   });
 
   it("uses the configured organisation name, and never repeats it when the sender's name already contains it", async () => {

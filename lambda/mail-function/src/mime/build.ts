@@ -52,6 +52,32 @@ export function inlineDataImages(html: string): { html: string; images: { cid: s
   return { html: out, images };
 }
 
+/** SES API v2 refuses a `FromEmailAddress` longer than this. */
+export const MAX_FROM_EMAIL_ADDRESS = 320;
+
+/**
+ * The From header of a built message, unfolded, as in `"Rosa Diaz (Stevens Blueprint)" <hello@x.org>`.
+ * SES (API v2) replaces a raw message's From header with the request's `FromEmailAddress`, so the
+ * request must carry this whole value, display name included, or recipients see the bare address.
+ */
+export function fromHeader(raw: Buffer): string | undefined {
+  const text = raw.toString("latin1");
+  const blank = /\r?\n\r?\n/.exec(text);
+  const head = (blank ? text.slice(0, blank.index) : text).replace(/\r?\n(?=[ \t])/g, "");
+  const line = head.split(/\r?\n/).find((l) => /^from:/i.test(l));
+  return line?.slice(5).trim() || undefined;
+}
+
+/**
+ * The `FromEmailAddress` for a built message: its From header, or the bare address when the header
+ * is missing or too long for SES (a long non-ASCII name grows several times once encoded). The
+ * message keeps its own From header either way; only what SES puts in the delivered copy differs.
+ */
+export function sesFromAddress(raw: Buffer, address: string): string {
+  const from = fromHeader(raw);
+  return from && Buffer.byteLength(from) <= MAX_FROM_EMAIL_ADDRESS ? from : address;
+}
+
 export async function buildMime(m: OutgoingMime): Promise<Buffer> {
   const inline = m.html ? inlineDataImages(m.html) : undefined;
   const composer = new MailComposer({

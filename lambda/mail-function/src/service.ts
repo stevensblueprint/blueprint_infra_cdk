@@ -38,7 +38,7 @@ import type {
 import { AppError, invalid, notFound } from "./errors.js";
 import { errorInfo, logger } from "./log.js";
 import { ID_PATTERN, newId, REQUEST_KEY_PATTERN, SES_MESSAGE_ID } from "./ids.js";
-import { buildMime, newMessageId, replyReferences, replySubject } from "./mime/build.js";
+import { buildMime, newMessageId, replyReferences, replySubject, sesFromAddress } from "./mime/build.js";
 import { composeBody, isBlank, MAX_COMPOSED_HTML } from "./mime/compose.js";
 import { excerptOf, extractAttachment, listAttachments, parseRaw, safeFilename, sanitizeEmailHtml, snippetOf, type ParsedMessage } from "./mime/parse.js";
 import { PHOTO_MAX_BYTES, photoKey, plainLine, SNIFF_BYTES, sniffPhotoType } from "./photos.js";
@@ -1047,7 +1047,7 @@ export class MailService {
       return this.failBeforeSend(attempt, releaseQuota, err);
     }
 
-    const outcome = await this.d.transport.sendRaw({ from: mailbox.address, recipients: attempt.recipients, raw, tags: { [SEND_TAG]: attempt.messageId! } });
+    const outcome = await this.d.transport.sendRaw({ from: sesFromAddress(raw, mailbox.address), recipients: attempt.recipients, raw, tags: { [SEND_TAG]: attempt.messageId! } });
 
     if (outcome.kind === "rejected" || outcome.kind === "throttled") {
       await releaseQuota();
