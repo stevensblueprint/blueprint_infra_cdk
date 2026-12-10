@@ -837,14 +837,40 @@ describe("Cognito", () => {
     expect(client.LogoutURLs).toEqual(MAIL.logoutUrls);
     expect(client.EnableTokenRevocation).toBe(true);
     expect(client.PreventUserExistenceErrors).toBe("ENABLED");
-    expect([client.IdTokenValidity, client.AccessTokenValidity, client.RefreshTokenValidity]).toEqual([60, 60, 720]);
+    expect([client.IdTokenValidity, client.AccessTokenValidity, client.RefreshTokenValidity]).toEqual([60, 60, 43200]);
     expect(client.TokenValidityUnits).toEqual({ IdToken: "minutes", AccessToken: "minutes", RefreshToken: "minutes" });
     const [[, branding]] = ofType(resources, "AWS::Cognito::ManagedLoginBranding");
-    expect(branding.Properties).toEqual({
+    const { Settings: settings, Assets: assets, ...rest } = branding.Properties;
+    expect(rest).toEqual({
       UserPoolId: group.UserPoolId,
       ClientId: { Ref: logicalId(stack, stack.mail!.userPoolClient) },
-      UseCognitoProvidedValues: true,
+      UseCognitoProvidedValues: false,
     });
+    // Mail's blue field behind a white form that carries the lockup; light mode only
+    expect(settings.components.pageBackground).toMatchObject({ image: { enabled: false }, lightMode: { color: "0068ccff" } });
+    expect(settings.components.form.logo).toMatchObject({ enabled: true, formInclusion: "IN" });
+    expect(settings.components.primaryButton.lightMode.defaults.backgroundColor).toBe("0068ccff");
+    expect(settings.categories.global.colorSchemeMode).toBe("LIGHT");
+    expect(settings.components.favicon.enabledTypes).toEqual(["ICO"]);
+    expect(assets.map((a: { Category: string; ColorMode: string; Extension: string }) => [a.Category, a.ColorMode, a.Extension])).toEqual([
+      ["FORM_LOGO", "LIGHT", "PNG"],
+      ["FAVICON_ICO", "LIGHT", "ICO"],
+    ]);
+    const png = Buffer.from(assets[0].Bytes, "base64");
+    expect(png.subarray(1, 4).toString("latin1")).toBe("PNG");
+    // Cognito refuses a logo outside 1:1 to 4:1 (width:height), read from the PNG header
+    const ratio = png.readUInt32BE(16) / png.readUInt32BE(20);
+    expect(ratio).toBeGreaterThanOrEqual(1);
+    expect(ratio).toBeLessThanOrEqual(4);
+    const ico = Buffer.from(assets[1].Bytes, "base64");
+    expect([...ico.subarray(0, 4)]).toEqual([0, 0, 1, 0]);
+    // Cognito takes colours as 8-digit RGBA hex, and refuses an asset over 1 MB or a style over 2 MB
+    const colours = JSON.stringify(settings).match(/"[A-Za-z]*[Cc]olor":"[^"]*"/g) ?? [];
+    expect(colours.length).toBeGreaterThan(20);
+    for (const c of colours) expect(c).toMatch(/:"[0-9A-Fa-f]{8}"$/);
+    const sizes = assets.map((a: { Bytes: string }) => Buffer.from(a.Bytes, "base64").length);
+    for (const size of sizes) expect(size).toBeLessThan(1024 * 1024);
+    expect(sizes.reduce((x: number, y: number) => x + y, 0)).toBeLessThan(2 * 1024 * 1024);
   });
 
   test("the api function gets the group name; the other handlers do not", () => {

@@ -1,3 +1,4 @@
+import * as fs from "fs";
 import * as path from "path";
 import { Construct } from "constructs";
 import { z } from "zod";
@@ -30,6 +31,10 @@ import { SqsEventSource } from "aws-cdk-lib/aws-lambda-event-sources";
 import { NodejsFunction, OutputFormat } from "aws-cdk-lib/aws-lambda-nodejs";
 import * as sesActions from "aws-cdk-lib/aws-ses-actions";
 import { MailWebConstruct, MailWebHosting } from "./mail-web-construct";
+
+/** Settings and images for Mail's managed login page (see MailManagedLoginBranding). */
+const MAIL_LOGIN_DIR = path.join(__dirname, "mail-login");
+const loginAsset = (file: string): string => fs.readFileSync(path.join(MAIL_LOGIN_DIR, file)).toString("base64");
 
 /** Resources from other stacks that Blueprint Mail builds on */
 export interface MailSharedResources extends MailWebHosting {
@@ -497,10 +502,12 @@ export class MailConstruct extends Construct {
       groupName: props.accessGroup,
       description: "Blueprint Mail: members can use every mailbox",
     });
-    // ID and access tokens last an hour. The refresh token lasts 12 hours:
-    // a working day of Discord "Open email" clicks without signing in again,
-    // and short enough that a token left in a browser expires overnight.
-    // Signing out revokes it (enableTokenRevocation).
+    // ID and access tokens last an hour. The refresh token lasts 30 days,
+    // as it does for the other Blueprint sites on this pool, so the pool's
+    // required MFA code comes up about once a month per browser. Signing out
+    // revokes it (enableTokenRevocation), and AdminUserGlobalSignOut revokes
+    // every refresh token a member has; an ID token already issued still
+    // passes the API's JWT authorizer until it expires, within the hour.
     this.userPoolClient = new cognito.UserPoolClient(this, "MailSpaClient", {
       userPool: this.userPool,
       userPoolClientName: "blueprint-mail-spa",
@@ -520,19 +527,27 @@ export class MailConstruct extends Construct {
       enableTokenRevocation: true,
       idTokenValidity: Duration.minutes(60),
       accessTokenValidity: Duration.minutes(60),
-      refreshTokenValidity: Duration.hours(12),
+      refreshTokenValidity: Duration.days(30),
     });
     // Sign-in happens only through the managed login pages (authorization
     // code + PKCE); no direct InitiateAuth flows besides token refresh.
     (this.userPoolClient.node.defaultChild as cognito.CfnUserPoolClient).explicitAuthFlows = [
       "ALLOW_REFRESH_TOKEN_AUTH",
     ];
-    // Default managed login style for this client, as website stacks add for
-    // theirs; managed login (version 2) shows no page for an unbranded client.
+    // Managed login (version 2) style for this client only: Mail's blue
+    // field behind a white form with the "blueprint | Mail" lockup, Mail's
+    // colours, and its favicon. The other sites' clients keep their own
+    // styles. settings.json is Cognito's full settings document (from
+    // DescribeManagedLoginBrandingByClient with merged resources), edited.
     new cognito.CfnManagedLoginBranding(this, "MailManagedLoginBranding", {
       userPoolId: this.userPool.userPoolId,
       clientId: this.userPoolClient.userPoolClientId,
-      useCognitoProvidedValues: true,
+      useCognitoProvidedValues: false,
+      settings: JSON.parse(fs.readFileSync(path.join(MAIL_LOGIN_DIR, "settings.json"), "utf8")),
+      assets: [
+        { category: "FORM_LOGO", colorMode: "LIGHT", extension: "PNG", bytes: loginAsset("lockup.png") },
+        { category: "FAVICON_ICO", colorMode: "LIGHT", extension: "ICO", bytes: loginAsset("favicon.ico") },
+      ],
     });
 
     // ---- SES configuration set ----------------------------------------
