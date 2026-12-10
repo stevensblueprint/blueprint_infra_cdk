@@ -100,6 +100,9 @@ export const StatusRequestSchema = z.object(
 );
 export type StatusInput = z.output<typeof StatusRequestSchema>;
 
+export const TrashRequestSchema = z.object({ expectedVersion: expectedVersion("expectedVersion is required") }, "The body must be a JSON object.");
+export type TrashInput = z.output<typeof TrashRequestSchema>;
+
 // ---- signatures and templates ------------------------------------------------------------------
 
 const snippetFields = (what: "signature" | "template") => ({
@@ -194,7 +197,7 @@ export const ListConversationsQuerySchema = z.object({
     .string()
     .optional()
     .transform((v) => v || undefined),
-  view: z.enum(["all", "unread", "needs_response", "sent", "resolved"], "Unknown view.").optional().default("all"),
+  view: z.enum(["all", "unread", "needs_response", "sent", "resolved", "trash"], "Unknown view.").optional().default("all"),
   q: z.string().optional(),
   cursor: z.string().optional(),
   limit: z

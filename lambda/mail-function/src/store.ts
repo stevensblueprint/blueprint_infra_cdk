@@ -21,10 +21,19 @@ import type {
  * together. See docs/blueprint_mail.md for the key map and throughput tradeoff.
  */
 
+/**
+ * A trashed conversation moves to the trash partitions of the same indexes, so the inbox lists never
+ * read it: "trash" (all mailboxes) and "mailboxTrash" hold Trash, and its status partition becomes
+ * TRASH#<status>, which nothing lists.
+ */
 export type ActivityPartition =
   | { kind: "all" }
   | { kind: "status"; status: ConversationStatus }
-  | { kind: "mailbox"; mailboxId: string };
+  | { kind: "mailbox"; mailboxId: string }
+  | { kind: "trash" }
+  | { kind: "mailboxTrash"; mailboxId: string }
+  /** Conversations whose purge started and has not finished (see `ConversationRecord.purgedAt`). */
+  | { kind: "purging" };
 
 export const ACTIVITY_SORT_KEY = "activityKey";
 const INDEX_PARTITION_KEYS = { gsi1: "gsi1pk", gsi2: "gsi2pk", gsi3: "gsi3pk" } as const;
@@ -39,6 +48,12 @@ export function activityIndex(p: ActivityPartition): { index: ActivityIndex; att
       return { index: "gsi2", attribute: INDEX_PARTITION_KEYS.gsi2, value: "ALL" };
     case "status":
       return { index: "gsi3", attribute: INDEX_PARTITION_KEYS.gsi3, value: `ALL#${p.status}` };
+    case "mailboxTrash":
+      return { index: "gsi1", attribute: INDEX_PARTITION_KEYS.gsi1, value: `TRASH#MB#${p.mailboxId}` };
+    case "trash":
+      return { index: "gsi2", attribute: INDEX_PARTITION_KEYS.gsi2, value: "TRASH" };
+    case "purging":
+      return { index: "gsi2", attribute: INDEX_PARTITION_KEYS.gsi2, value: "PURGING" };
   }
 }
 
@@ -93,12 +108,18 @@ export function recordOf<T>(item: Record<string, unknown> | undefined): T | unde
 
 export function conversationItem(c: ConversationRecord): Record<string, unknown> {
   const sort = activityKey(c);
+  if (c.purgedAt) {
+    // A tombstone is in no view; only an unfinished purge stays listed, so the next run finds it.
+    const purging = c.purgeDone ? {} : { [INDEX_PARTITION_KEYS.gsi2]: activityIndex({ kind: "purging" }).value, [ACTIVITY_SORT_KEY]: sort };
+    return { ...keys.conversation(c.mailboxId, c.id), type: "conversation", ...purging, ...c };
+  }
+  const trashed = Boolean(c.trashedAt);
   return {
     ...keys.conversation(c.mailboxId, c.id),
     type: "conversation",
-    [INDEX_PARTITION_KEYS.gsi1]: activityIndex({ kind: "mailbox", mailboxId: c.mailboxId }).value,
-    [INDEX_PARTITION_KEYS.gsi2]: activityIndex({ kind: "all" }).value,
-    [INDEX_PARTITION_KEYS.gsi3]: activityIndex({ kind: "status", status: c.status }).value,
+    [INDEX_PARTITION_KEYS.gsi1]: activityIndex(trashed ? { kind: "mailboxTrash", mailboxId: c.mailboxId } : { kind: "mailbox", mailboxId: c.mailboxId }).value,
+    [INDEX_PARTITION_KEYS.gsi2]: activityIndex(trashed ? { kind: "trash" } : { kind: "all" }).value,
+    [INDEX_PARTITION_KEYS.gsi3]: trashed ? `TRASH#${c.status}` : activityIndex({ kind: "status", status: c.status }).value,
     [ACTIVITY_SORT_KEY]: sort,
     ...c,
   };
@@ -109,14 +130,15 @@ export function conversationItem(c: ConversationRecord): Record<string, unknown>
 /**
  * One conditional write. Built by the functions below and applied with `MailStore.transact`, which
  * writes every op or none. `ifAbsent`: the item must not exist. `ifVersion`: its `version` must equal
- * the value. `ifAbsentOrRef`: missing, or an RFC row of kind "ref". `ifStatus`: its `status` must equal.
+ * the value. `ifAbsentOrRef`: missing, or an RFC row of kind "ref". `ifStatus`: its `status` must equal,
+ * and its `updatedAt` too when given (the copy the write is based on is still the stored one).
  */
 export type Condition =
   | { kind: "none" }
   | { kind: "ifAbsent" }
   | { kind: "ifVersion"; version: number }
   | { kind: "ifAbsentOrRef" }
-  | { kind: "ifStatus"; status: string };
+  | { kind: "ifStatus"; status: string; updatedAt?: string };
 
 export interface WriteOp {
   readonly item: Record<string, unknown> & ItemKey;
@@ -160,10 +182,11 @@ export function ingestMarkerPut(mailboxId: string, sesMessageId: string, convers
 }
 
 /** `expect` is the status the stored attempt must have, or "absent" for a new attempt. */
-export function attemptPut(a: SendAttemptRecord, expect: "absent" | SendAttemptRecord["status"]): WriteOp {
+/** `readAt`: also require the stored `updatedAt` the caller read, so no other write landed in between. */
+export function attemptPut(a: SendAttemptRecord, expect: "absent" | SendAttemptRecord["status"], readAt?: string): WriteOp {
   return {
     item: { ...keys.attempt(a.actorSub, a.requestKey), type: "attempt", ...a },
-    condition: expect === "absent" ? { kind: "ifAbsent" } : { kind: "ifStatus", status: expect },
+    condition: expect === "absent" ? { kind: "ifAbsent" } : { kind: "ifStatus", status: expect, ...(readAt ? { updatedAt: readAt } : {}) },
   };
 }
 
@@ -232,10 +255,11 @@ export interface MailStore {
   rfcRefPut(mailboxId: string, rfcId: string, conversationId: string): Promise<void>;
 
   getConversation(mailboxId: string, id: string): Promise<ConversationRecord | undefined>;
+  /** `rowKeys`: the keys of every row in the conversation's partition except the conversation row itself. */
   getConversationWithItems(
     mailboxId: string,
     id: string,
-  ): Promise<{ conversation: ConversationRecord; messages: MessageRecord[]; audit: AuditRecord[] } | undefined>;
+  ): Promise<{ conversation: ConversationRecord; messages: MessageRecord[]; audit: AuditRecord[]; rowKeys: ItemKey[] } | undefined>;
   /**
    * Up to `limit` conversations of one partition, newest activity first, with `activityKey` below
    * `before` (from the top when undefined). `exhausted`: nothing older remains.
@@ -262,10 +286,14 @@ export interface MailStore {
    * the reader was shown); a no-op when already read, changed since, or missing.
    */
   markRead(mailboxId: string, id: string, version: number): Promise<void>;
+  /** Deletes these rows; a missing row is fine. */
+  deleteItems(keys: ItemKey[]): Promise<void>;
+  /** Deletes an RFC Message-ID row only while it still points at `conversationId`. */
+  deleteRfcIdIf(mailboxId: string, rfcId: string, conversationId: string): Promise<void>;
 
   getOutbox(messageId: string): Promise<OutboxPointer | undefined>;
   /** Conditional attempt write; returns false when the stored attempt is not in the expected state. */
-  putAttemptIf(a: SendAttemptRecord, expect: "absent" | SendAttemptRecord["status"]): Promise<boolean>;
+  putAttemptIf(a: SendAttemptRecord, expect: "absent" | SendAttemptRecord["status"], readAt?: string): Promise<boolean>;
   getAttempt(sub: string, key: string): Promise<SendAttemptRecord | undefined>;
   getProviderIndex(providerMessageId: string): Promise<ProviderMessageIndex | undefined>;
 

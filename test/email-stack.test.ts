@@ -14,7 +14,7 @@ import {
   mailWebContentSecurityPolicy,
 } from "../lib/constructs/mail-web-construct";
 
-// Synthesis bundles the four mail handlers with the local esbuild for real.
+// Synthesis bundles the five mail handlers with the local esbuild for real.
 jest.setTimeout(120_000);
 
 const DOMAIN = "example.org";
@@ -453,7 +453,7 @@ describe("IAM", () => {
   test("the handlers that use the table can query every list index, and only this table's", () => {
     const { stack, resources } = withMail;
     const tableArn = { "Fn::GetAtt": [logicalId(stack, stack.mail!.table), "Arn"] };
-    for (const fn of [stack.mail!.functions.api, stack.mail!.functions.ingestWorker, stack.mail!.functions.sesEvents]) {
+    for (const fn of [stack.mail!.functions.api, stack.mail!.functions.ingestWorker, stack.mail!.functions.sesEvents, stack.mail!.functions.purgeTrash]) {
       const statements = statementsForRole(resources, roleIdOf(resources, logicalId(stack, fn)));
       const tableStatements = statements.filter((st) => actionsOf(st).some((a) => a.startsWith("dynamodb:")));
       expect(tableStatements).toHaveLength(1);
@@ -500,7 +500,7 @@ describe("IAM", () => {
     }
   });
 
-  test("app bucket access is explicit per function, and only the api deletes, and only member photos", () => {
+  test("app bucket access is explicit per function; the api deletes only member photos, the trash purge only bodies and sent copies", () => {
     const { stack, resources } = withMail;
     const fns = stack.mail!.functions;
     const appId = logicalId(stack, stack.mail!.appBucket);
@@ -513,6 +513,7 @@ describe("IAM", () => {
       [["s3:DeleteObject", "s3:GetObject", "s3:PutObject"], ["/photos/*"]],
     ]);
     expect(appGrants(fns.ingestWorker)).toEqual([[["s3:PutObject"], ["/bodies/*"]]]);
+    expect(appGrants(fns.purgeTrash)).toEqual([[["s3:DeleteObject"], ["/bodies/*", "/sent/*"]]]);
     for (const fn of [fns.receipt, fns.sesEvents]) expect(appGrants(fn)).toEqual([]);
     // The web deploy role deletes stale files from the web bucket only ("web app hosting" tests).
     const webDeployRoleId = logicalId(stack, stack.mail!.web.deployRole);
@@ -526,6 +527,12 @@ describe("IAM", () => {
         Effect: "Allow",
         Action: ["s3:DeleteObject", "s3:GetObject", "s3:PutObject"],
         Resource: { "Fn::Join": ["", [{ "Fn::GetAtt": [appId, "Arn"] }, "/photos/*"]] },
+      },
+      {
+        Sid: "AppBucketDeletePurged",
+        Effect: "Allow",
+        Action: "s3:DeleteObject",
+        Resource: ["/bodies/*", "/sent/*"].map((p) => ({ "Fn::Join": ["", [{ "Fn::GetAtt": [appId, "Arn"] }, p]] })),
       },
     ]);
   });
@@ -606,9 +613,10 @@ describe("Lambda handlers", () => {
     receipt: ["INGEST_QUEUE_URL", "MAILBOX_ADDRESSES"],
     ingestWorker: [...common],
     sesEvents: [...common],
+    purgeTrash: [...common],
   };
 
-  test("exactly four handlers: api, receipt, ingest-worker, ses-events", () => {
+  test("exactly five handlers: api, receipt, ingest-worker, ses-events, purge-trash", () => {
     const { stack, resources } = withMail;
     expect(Object.keys(stack.mail!.functions).sort()).toEqual(Object.keys(contractEnv).sort());
     const mailFunctions = ofType(resources, "AWS::Lambda::Function").filter(
@@ -695,7 +703,10 @@ describe("Lambda handlers", () => {
   });
 
   test("SES events reach ses-events only for the blueprint-mail configuration set", () => {
-    const [, rule] = ofType(withMail.resources, "AWS::Events::Rule")[0];
+    const { stack } = withMail;
+    const [, rule] = ofType(withMail.resources, "AWS::Events::Rule").find(([, r]) =>
+      JSON.stringify(r.Properties.Targets ?? []).includes(logicalId(stack, stack.mail!.functions.sesEvents)),
+    )!;
     expect(rule.Properties.EventPattern).toEqual({
       source: ["aws.ses"],
       detail: { mail: { tags: { "ses:configuration-set": ["blueprint-mail"] } } },
@@ -704,6 +715,27 @@ describe("Lambda handlers", () => {
     expect([...dest.Properties.EventDestination.MatchingEventTypes].sort()).toEqual(
       ["bounce", "complaint", "delivery", "deliveryDelay", "reject", "renderingFailure", "send"],
     );
+  });
+});
+
+describe("trash purge", () => {
+  test("runs once a day, retries twice, and alarms on errors", () => {
+    const { stack, resources } = withMail;
+    const fnId = logicalId(stack, stack.mail!.functions.purgeTrash);
+    const rules = ofType(resources, "AWS::Events::Rule").filter(([, r]) => JSON.stringify(r.Properties.Targets ?? []).includes(fnId));
+    expect(rules).toHaveLength(1);
+    expect(rules[0]![1].Properties.ScheduleExpression).toBe("cron(0 8 * * ? *)");
+    expect(rules[0]![1].Properties.Targets[0]).toMatchObject({ RetryPolicy: { MaximumRetryAttempts: 2 } });
+    const alarms = ofType(resources, "AWS::CloudWatch::Alarm").filter(([, a]) => JSON.stringify(a.Properties.Dimensions ?? []).includes(fnId));
+    expect(alarms.map(([, a]) => [a.Properties.MetricName, a.Properties.AlarmActions])).toEqual([["Errors", [{ Ref: logicalId(stack, stack.mail!.alertTopic) }]]]);
+  });
+
+  test("has no access to the inbound bucket and no SES permissions", () => {
+    const { stack, resources } = withMail;
+    const statements = statementsForRole(resources, roleIdOf(resources, logicalId(stack, stack.mail!.functions.purgeTrash)));
+    const inboundId = logicalId(stack, stack.emailToDiscord.inboundBucket);
+    expect(statements.filter((s) => JSON.stringify(s.Resource).includes(inboundId))).toEqual([]);
+    expect(statements.flatMap(actionsOf).filter((a) => a.startsWith("ses:"))).toEqual([]);
   });
 });
 

@@ -17,6 +17,7 @@ import {
   signaturePut,
   starterTemplatesMarkerPut,
   templatePut,
+  type ActivityPartition,
   type MailStore,
 } from "../src/store.js";
 import { makeStore, stopDynamo } from "./harness.js";
@@ -145,8 +146,56 @@ describe("conversations and transactions", () => {
     expect(Object.keys(got!).filter((k) => KEY_ATTRIBUTES.includes(k))).toEqual([]);
     expect("lastOutboundAt" in got!).toBe(false);
     const all = await store.getConversationWithItems("hello", c.id);
-    expect(all).toEqual({ conversation: got, messages: [message()], audit: [audit] });
+    const { rowKeys, ...records } = all!;
+    expect(records).toEqual({ conversation: got, messages: [message()], audit: [audit] });
+    // Every row but the conversation row: the message and the history entry.
+    expect(rowKeys.map((k) => [k.pk, k.sk.split("#")[0]]).sort()).toEqual([
+      [`CONV#hello#${c.id}`, "AUDIT"],
+      [`CONV#hello#${c.id}`, "MSG"],
+    ]);
     expect(await store.getConversationWithItems("hello", "000000009zzzzzzzzzzzz")).toBeUndefined();
+  });
+
+  it("keeps trashed conversations in the trash partitions only, and a purge tombstone only in the purging list until it is done", async () => {
+    const store = await makeStore();
+    const c = conversation();
+    await store.transact([conversationPut(c, 0)]);
+    const t = { ...c, version: c.version + 1, trashedAt: "2026-12-02T10:00:00.000Z" };
+    await store.transact([conversationPut(t, c.version)]);
+    expect(await ids(store, { kind: "all" }, undefined, 10)).toEqual([]);
+    expect(await ids(store, { kind: "mailbox", mailboxId: "hello" }, undefined, 10)).toEqual([]);
+    expect(await ids(store, { kind: "status", status: c.status }, undefined, 10)).toEqual([]);
+    expect(await ids(store, { kind: "trash" }, undefined, 10)).toEqual([`hello/${c.id}`]);
+    expect(await ids(store, { kind: "mailboxTrash", mailboxId: "hello" }, undefined, 10)).toEqual([`hello/${c.id}`]);
+    expect(await ids(store, { kind: "mailboxTrash", mailboxId: "npo" }, undefined, 10)).toEqual([]);
+    const tomb = { ...t, version: t.version + 1, purgedAt: "2027-01-02T08:00:00.000Z" };
+    await store.transact([conversationPut(tomb, t.version)]);
+    const everyView: ActivityPartition[] = [
+      { kind: "all" },
+      { kind: "mailbox", mailboxId: "hello" },
+      { kind: "status", status: c.status },
+      { kind: "trash" },
+      { kind: "mailboxTrash", mailboxId: "hello" },
+    ];
+    for (const p of everyView) expect(await ids(store, p, undefined, 10)).toEqual([]);
+    expect(await ids(store, { kind: "purging" }, undefined, 10)).toEqual([`hello/${c.id}`]);
+    await store.transact([conversationPut({ ...tomb, version: tomb.version + 1, purgeDone: true }, tomb.version)]);
+    for (const p of [...everyView, { kind: "purging" } as const]) expect(await ids(store, p, undefined, 10)).toEqual([]);
+    expect(await store.getConversation("hello", c.id)).toMatchObject({ purgedAt: tomb.purgedAt, purgeDone: true });
+  });
+
+  it("deletes rows by key, and an RFC Message-ID row only while it points at the conversation", async () => {
+    const store = await makeStore();
+    const m = message();
+    await store.transact([messagePut(m), rfcIndexPut("hello", "<a@example.org>", m.conversationId, m.id), rfcIndexPut("hello", "<b@example.org>", "000000002bbbbbbbbbbbb", "x")]);
+    await store.deleteRfcIdIf("hello", "<a@example.org>", m.conversationId);
+    await store.deleteRfcIdIf("hello", "<b@example.org>", m.conversationId);
+    await store.deleteRfcIdIf("hello", "<missing@example.org>", m.conversationId);
+    expect(await store.findConversationByRfcId("hello", "<a@example.org>")).toBeUndefined();
+    expect(await store.findConversationByRfcId("hello", "<b@example.org>")).toMatchObject({ conversationId: "000000002bbbbbbbbbbbb" });
+    const key = { pk: `CONV#${m.mailboxId}#${m.conversationId}`, sk: `MSG#${m.date}#${m.id}` };
+    await store.deleteItems([key, { pk: "CONV#hello#nothing", sk: "META" }]);
+    expect(await store.settleMessage(m, "delivered", "p", "r", ["unknown"])).toBe(false); // the message is gone
   });
 
   it("marks read without changing the version, and ignores a missing conversation", async () => {
@@ -228,6 +277,18 @@ describe("send attempts", () => {
     expect(await store.putAttemptIf({ ...a, status: "failed" }, "pending")).toBe(false);
     expect(await store.getAttempt("sub-alice", a.requestKey)).toEqual({ ...a, status: "accepted", providerMessageId: "0100abc" });
     expect(await store.getAttempt("sub-bob", a.requestKey)).toBeUndefined();
+  });
+
+  it("with the updatedAt it read, moves an attempt only if no other write landed since", async () => {
+    const store = await makeStore();
+    const a = attempt({ status: "delivered", updatedAt: "2026-12-01T10:00:00.000Z" });
+    await store.putAttemptIf(a, "absent");
+    const b = { ...a, recipients: [], updatedAt: "2026-12-31T08:00:00.000Z" };
+    expect(await store.putAttemptIf(b, "delivered", a.updatedAt)).toBe(true);
+    // A writer that read `a` before that write: same status, older copy.
+    expect(await store.putAttemptIf({ ...a, status: "complained" }, "delivered", a.updatedAt)).toBe(false);
+    expect(await rejection(store.transact([attemptPut({ ...a, status: "complained" }, "delivered", a.updatedAt)]))).toBeInstanceOf(ConditionFailed);
+    expect(await store.getAttempt("sub-alice", a.requestKey)).toEqual(b);
   });
 
   it("lets exactly one of two concurrent claims of a request key win", async () => {

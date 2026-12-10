@@ -326,7 +326,7 @@ export function assertValidMailConfig(
 
 const MAIL_FUNCTION_ROOT = path.join(__dirname, "../../lambda/mail-function");
 
-/** Runtime of the four mail functions; esbuild compiles for the same Node.js major. */
+/** Runtime of the mail functions; esbuild compiles for the same Node.js major. */
 export const MAIL_FUNCTION_RUNTIME = lambda.Runtime.NODEJS_24_X;
 export const MAIL_ESBUILD_TARGET = (() => {
   const major = /^nodejs(\d+)\.x$/.exec(MAIL_FUNCTION_RUNTIME.name)?.[1];
@@ -370,6 +370,7 @@ export class MailConstruct extends Construct {
     readonly receipt: NodejsFunction;
     readonly ingestWorker: NodejsFunction;
     readonly sesEvents: NodejsFunction;
+    readonly purgeTrash: NodejsFunction;
   };
 
   constructor(scope: Construct, id: string, props: MailConstructProps) {
@@ -604,7 +605,13 @@ export class MailConstruct extends Construct {
       description: "Blueprint Mail SES delivery, bounce and complaint events",
       environment: { ...common },
     });
-    this.functions = { api, receipt, ingestWorker, sesEvents };
+    const purgeTrash = this.mailFunction("PurgeTrashFunction", "purge-trash", {
+      timeout: Duration.minutes(5),
+      memorySize: 256,
+      description: "Blueprint Mail: deletes conversations that have been in Trash for 30 days",
+      environment: { ...common },
+    });
+    this.functions = { api, receipt, ingestWorker, sesEvents, purgeTrash };
 
     // Both are invoked asynchronously. After Lambda's retries the event lands
     // in a dead-letter queue (alarmed below) instead of being dropped.
@@ -620,7 +627,7 @@ export class MailConstruct extends Construct {
     });
 
     // ---- IAM -------------------------------------------------------------
-    for (const fn of [api, ingestWorker, sesEvents]) {
+    for (const fn of [api, ingestWorker, sesEvents, purgeTrash]) {
       this.table.grantReadWriteData(fn);
     }
     // App bucket: explicit object actions per prefix. The api reads bodies, sent MIME and attachment
@@ -644,6 +651,11 @@ export class MailConstruct extends Construct {
     );
     ingestWorker.addToRolePolicy(
       new iam.PolicyStatement({ sid: "AppBucketWriteBodies", actions: ["s3:PutObject"], resources: appObjects("bodies/") }),
+    );
+    // The trash purge deletes a purged conversation's bodies and sent copies. The bucket is versioned,
+    // so a delete leaves a noncurrent version, which "expire-noncurrent-versions" removes 30 days later.
+    purgeTrash.addToRolePolicy(
+      new iam.PolicyStatement({ sid: "AppBucketDeletePurged", actions: ["s3:DeleteObject"], resources: appObjects("bodies/", "sent/") }),
     );
 
     const sendPolicy = new iam.PolicyStatement({
@@ -708,6 +720,13 @@ export class MailConstruct extends Construct {
           maxEventAge: Duration.hours(6),
         }),
       ],
+    });
+
+    new events.Rule(this, "PurgeTrashSchedule", {
+      description: "Blueprint Mail: daily purge of conversations trashed more than 30 days ago",
+      // 08:00 UTC: early morning in New Jersey, when nobody is restoring anything.
+      schedule: events.Schedule.cron({ minute: "0", hour: "8" }),
+      targets: [new eventTargets.LambdaFunction(purgeTrash, { retryAttempts: 2 })],
     });
 
     // Invoke permission scoped to this account and this rule. Registered under
@@ -855,6 +874,12 @@ export class MailConstruct extends Construct {
       "ApiServerErrorsAlarm",
       "Blueprint Mail: the web API answered with 5xx errors",
       this.httpApi.metricServerError({ period: fiveMinutes, statistic: "Sum" }),
+      0,
+    );
+    alarm(
+      "PurgeTrashErrorsAlarm",
+      "Blueprint Mail: the daily trash purge failed for a conversation (the next run finishes it)",
+      purgeTrash.metricErrors({ period: Duration.hours(1), statistic: "Sum" }),
       0,
     );
     alarm(

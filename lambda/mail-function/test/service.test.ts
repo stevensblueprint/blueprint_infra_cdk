@@ -343,13 +343,13 @@ describe("replying", () => {
     expect((await h.service.listConversations({ view: "sent" })).conversations.map((c) => c.id)).toEqual([res.conversation.id]);
   });
 
-  it("shows the sender's own signature wordmark as text, without the blocked-images notice", async () => {
+  it("shows the sender's own signature wordmark, without the blocked-images notice", async () => {
     const h = await makeHarness();
     const wordmark = `<img src="${h.config.webBaseUrl}/brand/wordmark-blue@3x.png" width="94" height="19" alt="Stevens Blueprint">`;
     const res = await h.service.compose(alice, { mailboxId: "sponsor", requestKey: key(), subject: "Hi", to: [{ address: "lead@company.example.org" }], cc: [], html: `<p>Hello</p><p>${wordmark}</p>` });
     expect((await simpleParser(h.transport.calls[0]!.raw)).html).toContain(`${h.config.webBaseUrl}/brand/wordmark-blue@3x.png`); // recipients get the image
     const m = (await h.service.getConversation("sponsor", res.conversation.id)).messages[0]!;
-    expect(m.html).toContain("<span>Stevens Blueprint</span>");
+    expect(m.html).toContain(`<img src="${h.config.webBaseUrl}/brand/wordmark-blue@3x.png" width="94" height="19" alt="Stevens Blueprint" />`);
     expect(m.remoteContentBlocked).toBe(false);
   });
 
@@ -457,6 +457,263 @@ describe("a mailbox whose mail needs no response (inboundStatus resolved)", () =
     await h.service.setStatus(alice, "hello", c.id, { expectedVersion: c.version, status: "resolved" });
     await deliverTo(h, "hello", "Re: Plain question", await firstMessageId(h, "hello", c.id));
     expect((await h.service.listConversations({ mailboxId: "hello" })).conversations[0]).toMatchObject({ id: c.id, status: "needs_response", unread: true });
+  });
+});
+
+describe("trash", () => {
+  const to = (mb: string) => `${mb}@sitblueprint.com`;
+  const DAY = 86_400_000;
+  const views = ["all", "unread", "needs_response", "sent", "resolved"] as const;
+  const ids = async (h: Harness, q: Parameters<MailService["listConversations"]>[0]) => (await h.service.listConversations(q)).conversations.map((c) => c.id);
+  const deliverOne = async (h: Harness, mb: string, subject: string, extra: Partial<Parameters<typeof mail>[0]> = {}, opts: Parameters<Harness["deliver"]>[2] = {}) => {
+    await h.deliver(await mail({ from: "pat@example.org", to: to(mb), subject, ...extra }), [to(mb)], opts);
+    return (await h.service.listConversations({ mailboxId: mb, q: subject })).conversations[0]!;
+  };
+
+  it("moves a conversation out of every inbox view and into Trash, for all mailboxes and its own", async () => {
+    const h = await makeHarness();
+    const c = await deliverOne(h, "hello", "Volunteer day");
+    const kept = await deliverOne(h, "npo", "Grant");
+    const trashed = await h.service.trash(alice, "hello", c.id, { expectedVersion: c.version });
+    expect(trashed.trashedAt).toBeDefined();
+    for (const view of views) {
+      expect(await ids(h, { view })).not.toContain(c.id);
+      expect(await ids(h, { view, mailboxId: "hello" })).not.toContain(c.id);
+    }
+    expect(await ids(h, {})).toEqual([kept.id]);
+    expect(await ids(h, { view: "trash" })).toEqual([c.id]);
+    expect(await ids(h, { view: "trash", mailboxId: "hello" })).toEqual([c.id]);
+    expect(await ids(h, { view: "trash", mailboxId: "npo" })).toEqual([]);
+    expect(await ids(h, { view: "trash", q: "volunteer" })).toEqual([c.id]);
+    // Still readable from Trash, with who trashed it in its history.
+    const detail = await h.service.getConversation("hello", c.id);
+    expect(detail.trashedAt).toBe(trashed.trashedAt);
+    expect(detail.history.at(-1)).toMatchObject({ action: "trashed", actor: { name: alice.name } });
+  });
+
+  it("restores a conversation with the status it had", async () => {
+    const h = await makeHarness();
+    const c = await deliverOne(h, "hello", "Question");
+    const t = await h.service.trash(alice, "hello", c.id, { expectedVersion: c.version });
+    const r = await h.service.restore(alice, "hello", c.id, { expectedVersion: t.version });
+    expect(r.trashedAt).toBeUndefined();
+    expect(r.status).toBe("needs_response");
+    expect(await ids(h, { view: "needs_response" })).toEqual([c.id]);
+    expect(await ids(h, { view: "trash" })).toEqual([]);
+    expect((await h.service.getConversation("hello", c.id)).history.at(-1)).toMatchObject({ action: "restored" });
+  });
+
+  it("refuses a stale version, and trashing twice or restoring an inbox conversation changes nothing", async () => {
+    const h = await makeHarness();
+    const c = await deliverOne(h, "hello", "Twice");
+    const t = await h.service.trash(alice, "hello", c.id, { expectedVersion: c.version });
+    await expect(h.service.trash(alice, "hello", c.id, { expectedVersion: c.version })).rejects.toMatchObject({ code: "conflict" });
+    expect(await h.service.trash(alice, "hello", c.id, { expectedVersion: t.version })).toEqual(t);
+    const r = await h.service.restore(alice, "hello", c.id, { expectedVersion: t.version });
+    expect(await h.service.restore(alice, "hello", c.id, { expectedVersion: r.version })).toEqual(r);
+  });
+
+  it("new mail brings a trashed conversation back to the inbox; imported history does not", async () => {
+    const h = await makeHarness();
+    const c = await deliverOne(h, "hello", "Follow up");
+    const first = (await h.store.getConversationWithItems("hello", c.id))!.messages[0]!.rfcMessageId;
+    await h.service.trash(alice, "hello", c.id, { expectedVersion: c.version });
+    await h.deliver(await mail({ from: "pat@example.org", to: to("hello"), subject: "Re: Follow up", inReplyTo: first }), [to("hello")], { backfill: true });
+    expect(await ids(h, { view: "trash" })).toEqual([c.id]);
+    await h.deliver(await mail({ from: "pat@example.org", to: to("hello"), subject: "Re: Follow up", inReplyTo: first }), [to("hello")]);
+    expect(await ids(h, { view: "trash" })).toEqual([]);
+    expect((await h.service.listConversations({ view: "needs_response" })).conversations[0]).toMatchObject({ id: c.id, unread: true, messageCount: 3 });
+  });
+
+  it("replying from Trash brings the conversation back", async () => {
+    const h = await makeHarness();
+    const c = await deliverOne(h, "hello", "Reply from trash");
+    await h.service.trash(alice, "hello", c.id, { expectedVersion: c.version });
+    await h.service.reply(alice, "hello", c.id, { requestKey: key(), to: [{ address: "pat@example.org" }], cc: [], html: "Thanks!" });
+    expect(await ids(h, { view: "trash" })).toEqual([]);
+    expect(await ids(h, { view: "sent" })).toEqual([c.id]);
+  });
+
+  it("replying from Trash brings the conversation back even when the reply is not its newest activity", async () => {
+    const h = await makeHarness();
+    // Received mail stamped a little ahead of our clock, so the reply is older than the last activity.
+    const ahead = new Date(h.clock.now.getTime() + 60_000).toISOString();
+    const c = await deliverOne(h, "hello", "Clock skew", {}, { timestamp: ahead });
+    expect(c.lastActivityAt).toBe(ahead);
+    await h.service.trash(alice, "hello", c.id, { expectedVersion: c.version });
+    await h.service.reply(alice, "hello", c.id, { requestKey: key(), to: [{ address: "pat@example.org" }], cc: [], html: "Thanks!" });
+    expect(await ids(h, { view: "trash" })).toEqual([]);
+    expect(await ids(h, {})).toEqual([c.id]);
+  });
+
+  it("purges conversations trashed 30 days ago with their rows and stored bodies, and keeps newer ones", async () => {
+    const h = await makeHarness();
+    const old = await deliverOne(h, "hello", "Old spam");
+    const replyKey = key();
+    await h.service.reply(alice, "hello", old.id, { requestKey: replyKey, to: [{ address: "pat@example.org" }], cc: [], html: "No thanks" });
+    const sent = (await h.store.getAttempt(alice.sub, replyKey))!;
+    const recent = await deliverOne(h, "npo", "Recent");
+    const inbox = await deliverOne(h, "sponsor", "Keep me");
+    const before = (await h.store.getConversationWithItems("hello", old.id))!;
+    const oldNow = (await h.service.listConversations({ mailboxId: "hello" })).conversations[0]!;
+    await h.service.trash(alice, "hello", old.id, { expectedVersion: oldNow.version });
+    h.clock.now = new Date(h.clock.now.getTime() + 20 * DAY);
+    await h.service.trash(alice, "npo", recent.id, { expectedVersion: recent.version });
+    h.clock.now = new Date(h.clock.now.getTime() + 10 * DAY + 60_000);
+
+    expect(await h.service.purgeTrash()).toEqual({ purged: 1, kept: 0 });
+    // What is left is an empty tombstone: no other rows, no content.
+    const left = (await h.store.getConversationWithItems("hello", old.id))!;
+    expect(left.rowKeys).toEqual([]);
+    expect(left.conversation).toMatchObject({ subject: "", snippet: "", participants: [], searchText: "", purgeDone: true });
+    for (const m of before.messages) {
+      expect(await h.blobs.get(m.body)).toBeUndefined();
+      if (m.direction === "outbound") expect(await h.blobs.get(m.raw)).toBeUndefined();
+      expect(await h.store.findConversationByRfcId("hello", m.rfcMessageId)).toBeUndefined();
+    }
+    // The send attempt keeps its key and status but none of the message; our own Message-ID row goes too.
+    const attempt = (await h.store.getAttempt(alice.sub, replyKey))!;
+    expect(attempt).toMatchObject({ status: sent.status, recipients: [] });
+    expect(attempt.draft).toBeUndefined();
+    expect(await h.store.findConversationByRfcId("hello", sent.draft!.localRfcMessageId)).toBeUndefined();
+    expect(await ids(h, { view: "trash" })).toEqual([recent.id]);
+    expect(await ids(h, {})).toEqual([inbox.id]);
+    await expect(h.service.getConversation("hello", old.id)).rejects.toMatchObject({ code: "not_found" });
+    expect(await h.service.purgeTrash()).toEqual({ purged: 0, kept: 0 });
+  });
+
+  it("does not bring a purged conversation back when the same email is delivered or imported again", async () => {
+    const h = await makeHarness();
+    const raw = await mail({ from: "pat@example.org", to: to("hello"), subject: "Gone" });
+    await h.deliver(raw, [to("hello")], { sesMessageId: "purgedonce000000000001" });
+    const c = (await h.service.listConversations({ mailboxId: "hello" })).conversations[0]!;
+    await h.service.trash(alice, "hello", c.id, { expectedVersion: c.version });
+    h.clock.now = new Date(h.clock.now.getTime() + 31 * DAY);
+    expect(await h.service.purgeTrash()).toEqual({ purged: 1, kept: 0 });
+    await h.deliver(raw, [to("hello")], { sesMessageId: "purgedonce000000000001" });
+    await h.deliver(raw, [to("hello")], { sesMessageId: "purgedonce000000000001", backfill: true });
+    expect(await ids(h, {})).toEqual([]);
+  });
+
+  /** Runs `meanwhile` once, right after the purge reads a trashed conversation and before it writes. */
+  function interleave(h: Harness, meanwhile: (c: ConversationRecord) => Promise<unknown>) {
+    const read = h.store.getConversation.bind(h.store);
+    let done = false;
+    h.store.getConversation = async (mb, id) => {
+      const c = await read(mb, id);
+      if (!done && c?.trashedAt && !c.purgedAt) {
+        done = true;
+        await meanwhile(c);
+      }
+      return c;
+    };
+  }
+
+  it("keeps a conversation that was restored after the purge read it", async () => {
+    const h = await makeHarness();
+    const c = await deliverOne(h, "hello", "Race");
+    const body = (await h.store.getConversationWithItems("hello", c.id))!.messages[0]!.body;
+    await h.service.trash(alice, "hello", c.id, { expectedVersion: c.version });
+    h.clock.now = new Date(h.clock.now.getTime() + 31 * DAY);
+    interleave(h, (t) => h.service.restore(alice, "hello", c.id, { expectedVersion: t.version }));
+    expect(await h.service.purgeTrash()).toEqual({ purged: 0, kept: 1 });
+    expect(await ids(h, {})).toEqual([c.id]);
+    expect((await h.service.getConversation("hello", c.id)).messages).toHaveLength(1);
+    expect(await h.blobs.get(body)).toBeDefined();
+  });
+
+  it("keeps a conversation that got new mail after the purge read it", async () => {
+    const h = await makeHarness();
+    const c = await deliverOne(h, "hello", "Late reply");
+    const first = (await h.store.getConversationWithItems("hello", c.id))!.messages[0]!.rfcMessageId;
+    await h.service.trash(alice, "hello", c.id, { expectedVersion: c.version });
+    h.clock.now = new Date(h.clock.now.getTime() + 31 * DAY);
+    interleave(h, async () => h.deliver(await mail({ from: "pat@example.org", to: to("hello"), subject: "Re: Late reply", inReplyTo: first }), [to("hello")]));
+    expect(await h.service.purgeTrash()).toEqual({ purged: 0, kept: 1 });
+    expect((await h.service.getConversation("hello", c.id)).messages).toHaveLength(2);
+    expect(await ids(h, { view: "trash" })).toEqual([]);
+  });
+
+  it("finishes a purge that failed halfway on the next run, and hides the conversation meanwhile", async () => {
+    const h = await makeHarness();
+    const c = await deliverOne(h, "hello", "Halfway");
+    await h.service.reply(alice, "hello", c.id, { requestKey: key(), to: [{ address: "pat@example.org" }], cc: [], html: "Noted" });
+    const now = (await h.service.listConversations({ mailboxId: "hello" })).conversations[0]!;
+    const before = (await h.store.getConversationWithItems("hello", c.id))!;
+    await h.service.trash(alice, "hello", c.id, { expectedVersion: now.version });
+    h.clock.now = new Date(h.clock.now.getTime() + 31 * DAY);
+    const remove = h.blobs.delete.bind(h.blobs);
+    let failures = 1;
+    h.blobs.delete = async (ref) => {
+      if (failures-- > 0) throw new Error("S3 unavailable");
+      return remove(ref);
+    };
+    await expect(h.service.purgeTrash()).rejects.toThrow("1 conversation purge(s) failed");
+    await expect(h.service.getConversation("hello", c.id)).rejects.toMatchObject({ code: "not_found" });
+    for (const view of [...views, "trash"] as const) expect(await ids(h, { view })).toEqual([]);
+    // A reply that arrives now starts a new conversation instead of reviving the half-purged one.
+    await h.deliver(await mail({ from: "pat@example.org", to: to("hello"), subject: "Re: Halfway", inReplyTo: before.messages[0]!.rfcMessageId }), [to("hello")]);
+    const fresh = (await h.service.listConversations({})).conversations;
+    expect(fresh).toHaveLength(1);
+    expect(fresh[0]!.id).not.toBe(c.id);
+
+    expect(await h.service.purgeTrash()).toEqual({ purged: 1, kept: 0 });
+    expect((await h.store.getConversationWithItems("hello", c.id))!.rowKeys).toEqual([]);
+    for (const m of before.messages) expect(await h.blobs.get(m.body)).toBeUndefined();
+    expect(await h.service.purgeTrash()).toEqual({ purged: 0, kept: 0 });
+  });
+
+  it("never lets a late SES event read before the purge put back what the purge deleted", async () => {
+    const h = await makeHarness();
+    const c = await deliverOne(h, "hello", "Complaint race");
+    const replyKey = key();
+    await h.service.reply(alice, "hello", c.id, { requestKey: replyKey, to: [{ address: "pat@example.org" }], cc: [], html: "Sent" });
+    const providerId = h.transport.providerIds.at(-1)!;
+    const now = (await h.service.listConversations({ mailboxId: "hello" })).conversations[0]!;
+    await h.service.trash(alice, "hello", c.id, { expectedVersion: now.version });
+    h.clock.now = new Date(h.clock.now.getTime() + 31 * DAY);
+    // From here the clock stands still: the delivery, the event's read and the purge share one millisecond.
+    const frozen = h.clock.now;
+    Object.assign(h.service, { now: () => new Date(frozen) });
+    expect(await h.service.applySesEvent({ eventType: "Delivery", mail: { messageId: providerId } } as SesEventDetail)).toBe("updated");
+    // The event reads the attempt (with its draft), then the whole purge runs before it writes.
+    const read = h.store.getAttempt.bind(h.store);
+    let raced = false;
+    h.store.getAttempt = async (sub, k) => {
+      const a = await read(sub, k);
+      if (!raced) {
+        raced = true;
+        expect(await h.service.purgeTrash()).toEqual({ purged: 1, kept: 0 });
+      }
+      return a;
+    };
+    const complaint = { eventType: "Complaint", complaint: {}, mail: { messageId: providerId } } as SesEventDetail;
+    await expect(h.service.applySesEvent(complaint)).rejects.toThrow("send attempt changed concurrently");
+    expect((await read(alice.sub, replyKey))!.draft).toBeUndefined();
+    // Its retry reads the stripped attempt: the status moves, nothing is written to the conversation.
+    expect(await h.service.applySesEvent(complaint)).toBe("updated");
+    expect(await read(alice.sub, replyKey)).toMatchObject({ status: "complained", recipients: [] });
+    expect((await read(alice.sub, replyKey))!.draft).toBeUndefined();
+    expect((await h.store.getConversationWithItems("hello", c.id))!.rowKeys).toEqual([]);
+  });
+
+  it("files a reply to a purged sent message, and a late SES event for it, without bringing the conversation back", async () => {
+    const h = await makeHarness();
+    const c = await deliverOne(h, "hello", "Purged send");
+    await h.service.reply(alice, "hello", c.id, { requestKey: key(), to: [{ address: "pat@example.org" }], cc: [], html: "Sent before the purge" });
+    const providerId = h.transport.providerIds.at(-1)!;
+    const now = (await h.service.listConversations({ mailboxId: "hello" })).conversations[0]!;
+    await h.service.trash(alice, "hello", c.id, { expectedVersion: now.version });
+    h.clock.now = new Date(h.clock.now.getTime() + 31 * DAY);
+    expect(await h.service.purgeTrash()).toEqual({ purged: 1, kept: 0 });
+
+    await h.service.applySesEvent({ eventType: "Bounce", bounce: { bounceType: "Permanent" }, mail: { messageId: providerId } });
+    expect((await h.store.getConversationWithItems("hello", c.id))!.rowKeys).toEqual([]);
+    await h.deliver(await mail({ from: "pat@example.org", to: to("hello"), subject: "Re: Purged send", inReplyTo: h.transport.rfcMessageId(providerId) }), [to("hello")]);
+    const list = (await h.service.listConversations({})).conversations;
+    expect(list).toHaveLength(1);
+    expect(list[0]!.id).not.toBe(c.id);
+    expect((await h.store.getConversationWithItems("hello", c.id))!.rowKeys).toEqual([]);
   });
 });
 

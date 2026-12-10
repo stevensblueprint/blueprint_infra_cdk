@@ -64,7 +64,7 @@ function holds(c: Condition, existing: Item | undefined): boolean {
     case "ifAbsentOrRef":
       return !existing || existing.kind === "ref";
     case "ifStatus":
-      return existing?.status === c.status;
+      return existing?.status === c.status && (c.updatedAt === undefined || existing.updatedAt === c.updatedAt);
   }
 }
 
@@ -139,12 +139,17 @@ export class MemoryMailStore implements MailStore {
     let conversation: ConversationRecord | undefined;
     const messages: MessageRecord[] = [];
     const audit: AuditRecord[] = [];
+    const rowKeys: ItemKey[] = [];
     for (const item of this.partition(keys.conversationPartition(mailboxId, id))) {
-      if (item.type === "conversation") conversation = recordOf<ConversationRecord>(item);
-      else if (item.type === "message") messages.push(recordOf<MessageRecord>(item)!);
+      if (item.type === "conversation") {
+        conversation = recordOf<ConversationRecord>(item);
+        continue;
+      }
+      rowKeys.push({ pk: item.pk as string, sk: item.sk as string });
+      if (item.type === "message") messages.push(recordOf<MessageRecord>(item)!);
       else if (item.type === "audit") audit.push(recordOf<AuditRecord>(item)!);
     }
-    return conversation ? { conversation, messages, audit } : undefined;
+    return conversation ? { conversation, messages, audit, rowKeys } : undefined;
   }
 
   async queryActivity(partition: ActivityPartition, before: string | undefined, limit: number): Promise<{ items: ConversationRecord[]; exhausted: boolean }> {
@@ -199,15 +204,24 @@ export class MemoryMailStore implements MailStore {
     if (item?.unread === true && item.version === version) this.write({ ...item, ...key, unread: false });
   }
 
+  async deleteItems(itemKeys: ItemKey[]): Promise<void> {
+    for (const key of itemKeys) this.remove(key);
+  }
+
+  async deleteRfcIdIf(mailboxId: string, rfcId: string, conversationId: string): Promise<void> {
+    const key = keys.rfcId(mailboxId, rfcId);
+    if (this.read(key)?.conversationId === conversationId) this.remove(key);
+  }
+
   // ---- send attempts --------------------------------------------------------------------------
 
   async getOutbox(messageId: string): Promise<OutboxPointer | undefined> {
     return recordOf<OutboxPointer>(this.read(keys.outbox(messageId)));
   }
 
-  async putAttemptIf(a: SendAttemptRecord, expect: "absent" | SendAttemptRecord["status"]): Promise<boolean> {
+  async putAttemptIf(a: SendAttemptRecord, expect: "absent" | SendAttemptRecord["status"], readAt?: string): Promise<boolean> {
     try {
-      this.putOne(attemptPut(a, expect));
+      this.putOne(attemptPut(a, expect, readAt));
       return true;
     } catch (err) {
       if (err instanceof ConditionFailed) return false;

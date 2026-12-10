@@ -265,17 +265,37 @@ describe("quoted history: Outlook, titles and excerpts", () => {
     expect(sanitizeEmailHtml('<xmp><img src="x" onerror="alert(1)"></xmp><p>ok</p>').html).toBe("<p>ok</p>");
   });
 
-  it("shows this app's own signature image as its alt text, without the blocked-images notice", () => {
+  it("keeps this app's own signature image, without the blocked-images notice", () => {
     const own = { ownImages: "https://mail.example.org/brand/" };
     const wordmark = '<a href="https://example.org"><img src="https://mail.example.org/brand/wordmark.png" alt="Example Org" style="font-weight:600"></a>';
     expect(sanitizeEmailHtml(wordmark, own)).toEqual({
-      html: '<a href="https://example.org" rel="noopener noreferrer nofollow"><span style="font-weight:600">Example Org</span></a>',
+      html: '<a href="https://example.org" rel="noopener noreferrer nofollow"><img src="https://mail.example.org/brand/wordmark.png" alt="Example Org" style="font-weight:600" /></a>',
       remoteContentBlocked: false,
     });
-    // Anything else is still remote content, and without the option the wordmark is too.
-    expect(sanitizeEmailHtml('<img src="https://mail.example.org/other/p.gif">', own).remoteContentBlocked).toBe(true);
-    expect(sanitizeEmailHtml('<img src="https://mail.example.org.evil.example/brand/x.png">', own).remoteContentBlocked).toBe(true);
-    expect(sanitizeEmailHtml(wordmark).remoteContentBlocked).toBe(true);
+    // Anything else is still remote content and removed, and without the option the wordmark is too.
+    for (const other of [
+      '<img src="https://mail.example.org/other/p.gif">',
+      '<img src="https://mail.example.org.evil.example/brand/x.png">',
+      '<img src="https://mail.example.org/brand/../api/me">',
+      '<img src="https://mail.example.org/brand/%2e%2e/api/me">',
+      '<img src="https://mail.example.org/brand/.%2e/api/me">',
+      '<img src="https://mail.example.org/brand/.&#9;./api/me">',
+      '<img src="https://mail.example.org/brand/.\\./api/me">',
+      '<img src="https://mail.example.org/brand/sub/x.png">',
+      '<img src="https://mail.example.org/brand/wordmark.png?track=1">',
+      '<img src="https://mail.example.org/brand/wordmark.png#f">',
+      '<img src="https://mail.example.org/brand/">',
+      '<img src="https://mail.example.org/brand/x.svg">',
+      '<img src="https://user@mail.example.org/brand/x.png">',
+      '<img src="https://mail.example.org:8443/brand/x.png">',
+      '<img src="https://tracker.example.com/pixel.gif">',
+    ]) {
+      expect(sanitizeEmailHtml(other, own)).toEqual({ html: "", remoteContentBlocked: true });
+    }
+    expect(sanitizeEmailHtml(wordmark)).toEqual({ html: '<a href="https://example.org" rel="noopener noreferrer nofollow"></a>', remoteContentBlocked: true });
+    // The 3x file the signature uses, and an origin given without the folder's trailing slash keeps nothing.
+    expect(sanitizeEmailHtml('<img src="https://mail.example.org/brand/wordmark-blue@3x.png">', own).html).toBe('<img src="https://mail.example.org/brand/wordmark-blue@3x.png" />');
+    expect(sanitizeEmailHtml('<img src="https://mail.example.org/brandx.png">', { ownImages: "https://mail.example.org/brand" }).html).toBe("");
   });
 
   it("an excerpt cuts at a wrapped attribution, an Original Message line or a trailing quote, and nowhere else", () => {

@@ -27,6 +27,7 @@ Each entry is `lambda/mail-function/src/handlers/<name>.ts` exporting `handler`,
 | `receipt` | New SES receipt rule, Lambda action, Event invocation | Copies envelope metadata (SES message ID, envelope recipients, verdicts, timestamp) to the ingest queue. Never reads mail content |
 | `ingest-worker` | SQS ingest queue, batch 5, partial batch failures | Reads raw MIME from the inbound bucket, parses, stores, threads |
 | `ses-events` | EventBridge rule on SES events for the configuration set | Updates send attempts on delivery, bounce, complaint, reject, delay, and records sends whose API call ended before it could (see "Failure handling" and "Delivery status") |
+| `purge-trash` | EventBridge schedule, daily at 08:00 UTC, 2 retries | Deletes conversations that have been in Trash for 30 days (see "Trash") |
 
 ## Why a second receipt rule
 
@@ -36,12 +37,12 @@ SES allows one active receipt rule set per region, and `inbound-invoice-rules` i
 
 | Variable | Used by | Meaning |
 | --- | --- | --- |
-| `TABLE_NAME` | api, ingest-worker, ses-events | Single table: `pk`/`sk` strings and three list indexes, below |
-| `MAILBOXES_JSON` | api, ingest-worker, ses-events | Mailbox config, below |
-| `APP_BUCKET` | api, ingest-worker, ses-events | Private bucket: parsed bodies, sent MIME, attachment downloads (`attachments/` expires after 1 day) and member photos (`photos/`). Signatures, templates and profiles live in the table, not here |
-| `INBOUND_BUCKET` | api, ingest-worker, ses-events | Existing inbound bucket; only `api` and `ingest-worker` can read it |
-| `INBOUND_PREFIX` | api, ingest-worker, ses-events | `emails/` |
-| `WEB_BASE_URL` | api, ingest-worker, ses-events | e.g. `https://mail.sitblueprint.com`, https, no trailing slash |
+| `TABLE_NAME` | api, ingest-worker, ses-events, purge-trash | Single table: `pk`/`sk` strings and three list indexes, below |
+| `MAILBOXES_JSON` | api, ingest-worker, ses-events, purge-trash | Mailbox config, below |
+| `APP_BUCKET` | api, ingest-worker, ses-events, purge-trash | Private bucket: parsed bodies, sent MIME, attachment downloads (`attachments/` expires after 1 day) and member photos (`photos/`). Signatures, templates and profiles live in the table, not here |
+| `INBOUND_BUCKET` | api, ingest-worker, ses-events, purge-trash | Existing inbound bucket; only `api` and `ingest-worker` can read it |
+| `INBOUND_PREFIX` | api, ingest-worker, ses-events, purge-trash | `emails/` |
+| `WEB_BASE_URL` | api, ingest-worker, ses-events, purge-trash | e.g. `https://mail.sitblueprint.com`, https, no trailing slash |
 | `SEND_QUOTA_PER_USER_HOUR` | api | Default 30 |
 | `SEND_QUOTA_GLOBAL_DAY` | api | Default 300. SES enforces its own account and region quotas |
 | `SES_CONFIGURATION_SET` | api | `blueprint-mail`, used for every send |
@@ -50,7 +51,7 @@ SES allows one active receipt rule set per region, and `inbound-invoice-rules` i
 | `ACCESS_GROUP` | api | Cognito group whose members may use Mail (`MAIL_ACCESS_GROUP`, default `eboard-mail`) |
 | `SENDER_ORGANIZATION` | api | Organisation name in the From line of sent mail (`MAIL_SENDER_ORGANIZATION`, default `Stevens Blueprint`) |
 
-`api`, `ingest-worker` and `ses-events` load the same service config, so they all get the first six variables. A variable is not a permission: what each function can reach is set in IAM below. The synth tests assert each function's variable names exactly.
+`api`, `ingest-worker`, `ses-events` and `purge-trash` load the same service config, so they all get the first six variables. A variable is not a permission: what each function can reach is set in IAM below. The synth tests assert each function's variable names exactly.
 
 ### Mailbox config (`MAILBOXES_JSON`)
 
@@ -115,8 +116,8 @@ Stack outputs the frontend and its workflow need: `MailUserPoolId`, `MailUserPoo
 
 - `api`: `ses:SendEmail` and `ses:SendRawEmail` only on the domain identity and the configuration set, with `ses:FromAddress` limited to the SES mailbox addresses. No other mail function can send.
 - `api`, `ingest-worker`: `s3:GetObject` on `<inbound bucket>/emails/*` only, plus `kms:Decrypt` when the deployed bucket uses a KMS key.
-- App bucket: `api` gets `s3:GetObject` and `s3:PutObject` on `bodies/*`, `sent/*` and `attachments/*`, and `s3:GetObject`, `s3:PutObject` and `s3:DeleteObject` on `photos/*` only (it removes refused uploads and replaced or removed photos); `ingest-worker` gets `s3:PutObject` on `bodies/*`. `receipt` and `ses-events` have no app bucket access. No other mail role can delete from the app bucket, and none can delete object versions.
-- `api`, `ingest-worker`, `ses-events`: read and write on the table and its index.
+- App bucket: `api` gets `s3:GetObject` and `s3:PutObject` on `bodies/*`, `sent/*` and `attachments/*`, and `s3:GetObject`, `s3:PutObject` and `s3:DeleteObject` on `photos/*` only (it removes refused uploads and replaced or removed photos); `ingest-worker` gets `s3:PutObject` on `bodies/*`. `purge-trash` gets `s3:DeleteObject` on `bodies/*` and `sent/*` only, for the conversations it purges. `receipt` and `ses-events` have no app bucket access. No other mail role can delete from the app bucket, and none can delete object versions.
+- `api`, `ingest-worker`, `ses-events`, `purge-trash`: read and write on the table and its index.
 - No mail handler can write to or delete from the inbound bucket.
 - `receipt`: only `sqs:SendMessage` on the ingest queue (plus Lambda's own access to its failure destination queue).
 - Web deploy role: see "Web app hosting". It cannot reach the app bucket, the inbound bucket or the table.
@@ -127,7 +128,7 @@ Stack outputs the frontend and its workflow need: `MailUserPoolId`, `MailUserPoo
 
 - The ingest queue has a dead-letter queue after 5 receives.
 - `receipt` and `ses-events` are invoked asynchronously. Each gets 2 Lambda retries within 6 hours, then an on-failure destination queue. The EventBridge target for `ses-events` also has its own dead-letter queue and 8 retries.
-- Every dead-letter queue (ingest, receipt failures, SES events) has an alarm on any visible message (`ApproximateNumberOfMessagesVisible`, maximum over 5 minutes), sent to the alert topic. Missing data is treated as not breaching: an empty, idle queue stops reporting, while a queue holding a message keeps reporting, so the alarm stays in ALARM until the queue is drained. `NumberOfMessagesSent` would not work, because SQS does not count messages moved by a redrive policy. Other alarms: ingest queue age over 15 minutes, `api` or `receipt` function errors, and any HTTP API 5xx response in 5 minutes (this includes 503 `mailbox_unavailable` and integration timeouts, which the function error alarm does not see).
+- Every dead-letter queue (ingest, receipt failures, SES events) has an alarm on any visible message (`ApproximateNumberOfMessagesVisible`, maximum over 5 minutes), sent to the alert topic. Missing data is treated as not breaching: an empty, idle queue stops reporting, while a queue holding a message keeps reporting, so the alarm stays in ALARM until the queue is drained. `NumberOfMessagesSent` would not work, because SQS does not count messages moved by a redrive policy. Other alarms: ingest queue age over 15 minutes, `api`, `receipt` or `purge-trash` function errors, and any HTTP API 5xx response in 5 minutes (this includes 503 `mailbox_unavailable` and integration timeouts, which the function error alarm does not see).
 - Every HTTP body and query string, SQS message and EventBridge event is parsed with Zod (`src/schemas.ts`) before it reaches the service. An invalid request gets 422 `invalid` with one plain message naming the field. Product limits (recipient count, sizes, quotas) stay in `service.ts`. An SQS or EventBridge message with an unexpected shape is logged by field path only and fails, so it ends in that queue's dead-letter queue.
 
 ### Sends that end mid-flight
@@ -242,9 +243,27 @@ Lists query one index partition, newest activity first, and may read several bat
 | `gsi2` | `gsi2pk` = `ALL` | Every mailbox, every status | All mailboxes: All, Unread, Sent |
 | `gsi3` | `gsi3pk` = `ALL#<status>` | Every mailbox, one status | All mailboxes: Needs response, Resolved |
 
+A conversation in Trash moves to other partitions of the same indexes: `gsi1pk` = `TRASH#MB#<mailboxId>` (one mailbox's Trash), `gsi2pk` = `TRASH` (Trash for all mailboxes) and `gsi3pk` = `TRASH#<status>`, which nothing lists. So no inbox view ever reads a trashed conversation, and Trash is read like any other view. A conversation being purged has only `gsi2pk` = `PURGING`, and a purged one is in no index (see "Trash").
+
 All three sort on `activityKey` = `<lastActivityAt>#<conversationId>#<mailboxId>`, so ties break by conversation ID, then mailbox. `lambda/mail-function/table-indexes.json` is the shared definition: DynamoDB Local is created from it and `test/email-stack.test.ts` checks the CDK table against it. `ALL` and `ALL#<status>` are single partitions on purpose: a few SES mailboxes and a small E-Board write far below one conversation per second, and one partition takes 1,000 writes and 3,000 reads per second. Revisit if a high-volume mailbox (a busy Gmail account) is ever added.
 
 When a view or search is narrower than its partition, the API filters while reading and stops when the scan reaches its 2,000-conversation budget, checked between batches; only then can a page come back short (even empty) with a `nextCursor`, which continues where it stopped. The cursor is opaque (base64url JSON of the partition and the last examined sort key) and is refused with 422 when it comes from a different partition.
+
+## Trash
+
+A member can move a conversation to Trash (`POST .../trash`). It leaves every inbox view and shows only in the Trash view, where anyone can open it and restore it (`POST .../restore`) with the status it had. Both need the conversation's current `version` and add an entry to its history. New inbound mail restores a trashed conversation (it lands in Needs response as usual), and so does replying from Trash; mail copied in by the historical import does not.
+
+`purge-trash` runs daily and deletes every conversation trashed more than 30 days before the run. Each step can be repeated, so a run that stops halfway is finished by the next one:
+
+1. The conversation row becomes a tombstone: its content (subject, participants, snippet, search text) is removed and it moves to the `PURGING` index partition. This write is conditional on the version the purge read, so a conversation restored or changed in between is kept. From then on the API answers 404 for it, and no write can change it: new mail that threads to it starts a new conversation.
+2. Its other rows (messages, history) are deleted, with its parsed bodies and sent copies in the app bucket, its Message-ID index rows, and the content kept on its send attempts (the draft and recipients; the attempt keeps its key and status, so a late SES event still finds it but records nothing). The partition is read again until it is empty, which catches a row written while the tombstone went in.
+3. The tombstone leaves `PURGING`. It stays in the table for good, holding only IDs and dates, so the conversation ID is never reused.
+
+Each run first finishes the conversations left in `PURGING`. One conversation failing does not stop the others; the run then fails, which alarms (`purge-trash` errors). What it does not delete:
+
+- The received email in the inbound bucket. Mail only reads that bucket; it is the archive the email forwarder writes and the import reads.
+- The ingest marker, so a redelivery or a rerun of the import does not bring the conversation back, and the provider index and outbox rows of its sends (IDs only).
+- Older object versions: the app bucket is versioned, and the `expire-noncurrent-versions` lifecycle rule removes a deleted body 30 days later. Point-in-time recovery keeps table backups for 35 days.
 
 ## Local development
 

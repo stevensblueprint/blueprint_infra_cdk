@@ -54,7 +54,13 @@ function conditionParams(c: Condition): ConditionParams {
     case "ifAbsentOrRef":
       return { ConditionExpression: "attribute_not_exists(pk) OR #k = :ref", ExpressionAttributeNames: { "#k": "kind" }, ExpressionAttributeValues: { ":ref": "ref" } };
     case "ifStatus":
-      return { ConditionExpression: "#s = :e", ExpressionAttributeNames: { "#s": "status" }, ExpressionAttributeValues: { ":e": c.status } };
+      return c.updatedAt === undefined
+        ? { ConditionExpression: "#s = :e", ExpressionAttributeNames: { "#s": "status" }, ExpressionAttributeValues: { ":e": c.status } }
+        : {
+            ConditionExpression: "#s = :e AND updatedAt = :u",
+            ExpressionAttributeNames: { "#s": "status" },
+            ExpressionAttributeValues: { ":e": c.status, ":u": c.updatedAt },
+          };
   }
 }
 
@@ -130,12 +136,17 @@ export class DynamoMailStore implements MailStore {
     let conversation: ConversationRecord | undefined;
     const messages: MessageRecord[] = [];
     const audit: AuditRecord[] = [];
+    const rowKeys: ItemKey[] = [];
     for (const item of await this.queryPartition(keys.conversationPartition(mailboxId, id))) {
-      if (item.type === "conversation") conversation = recordOf<ConversationRecord>(item);
-      else if (item.type === "message") messages.push(recordOf<MessageRecord>(item)!);
+      if (item.type === "conversation") {
+        conversation = recordOf<ConversationRecord>(item);
+        continue;
+      }
+      rowKeys.push({ pk: item.pk as string, sk: item.sk as string });
+      if (item.type === "message") messages.push(recordOf<MessageRecord>(item)!);
       else if (item.type === "audit") audit.push(recordOf<AuditRecord>(item)!);
     }
-    return conversation ? { conversation, messages, audit } : undefined;
+    return conversation ? { conversation, messages, audit, rowKeys } : undefined;
   }
 
   async queryActivity(partition: ActivityPartition, before: string | undefined, limit: number): Promise<{ items: ConversationRecord[]; exhausted: boolean }> {
@@ -209,15 +220,35 @@ export class DynamoMailStore implements MailStore {
     }
   }
 
+  async deleteItems(itemKeys: ItemKey[]): Promise<void> {
+    // One request per row keeps this simple; a purge deletes a few dozen rows a day at most.
+    for (const key of itemKeys) await this.doc.send(new DeleteCommand({ TableName: this.table, Key: key }));
+  }
+
+  async deleteRfcIdIf(mailboxId: string, rfcId: string, conversationId: string): Promise<void> {
+    try {
+      await this.doc.send(
+        new DeleteCommand({
+          TableName: this.table,
+          Key: keys.rfcId(mailboxId, rfcId),
+          ConditionExpression: "conversationId = :c",
+          ExpressionAttributeValues: { ":c": conversationId },
+        }),
+      );
+    } catch (err) {
+      if (!isConditionFailure(err)) throw err;
+    }
+  }
+
   // ---- send attempts --------------------------------------------------------------------------
 
   async getOutbox(messageId: string): Promise<OutboxPointer | undefined> {
     return recordOf<OutboxPointer>(await this.get(keys.outbox(messageId)));
   }
 
-  async putAttemptIf(a: SendAttemptRecord, expect: "absent" | SendAttemptRecord["status"]): Promise<boolean> {
+  async putAttemptIf(a: SendAttemptRecord, expect: "absent" | SendAttemptRecord["status"], readAt?: string): Promise<boolean> {
     try {
-      await this.transact([attemptPut(a, expect)]);
+      await this.transact([attemptPut(a, expect, readAt)]);
       return true;
     } catch (err) {
       if (err instanceof ConditionFailed) return false;

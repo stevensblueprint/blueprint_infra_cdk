@@ -135,6 +135,12 @@ export interface ConversationSummary {
   /** Optimistic concurrency token; send it back on state changes. */
   version: number;
   flags: MessageFlag[];
+  /**
+   * When a member moved it to Trash. Absent for a conversation in the inbox. A trashed conversation
+   * shows only in the Trash view, comes back on restore or on new inbound mail, and is deleted for
+   * good 30 days after this time.
+   */
+  trashedAt?: string;
 }
 
 /** spam: SES spam verdict failed. auth_failed: DMARC failed or neither SPF nor DKIM passed. */
@@ -211,11 +217,12 @@ export interface MessagePage {
 export interface AuditEntry {
   at: string;
   actor: Person | { sub: "system"; name: string };
-  action: "ingested" | "replied" | "composed" | "status_changed" | "send_failed" | "send_unknown";
+  action: "ingested" | "replied" | "composed" | "status_changed" | "send_failed" | "send_unknown" | "trashed" | "restored";
   detail?: string;
 }
 
-export type ConversationView = "all" | "unread" | "needs_response" | "sent" | "resolved";
+/** Every view but "trash" leaves trashed conversations out; "trash" shows only them. */
+export type ConversationView = "all" | "unread" | "needs_response" | "sent" | "resolved" | "trash";
 
 export interface ListConversationsQuery {
   /** Omit for all mailboxes. */
@@ -293,6 +300,11 @@ export interface SendResponse {
 export interface StatusRequest {
   expectedVersion: number;
   status: "needs_response" | "waiting" | "resolved";
+}
+
+/** Body of POST .../trash and POST .../restore. */
+export interface TrashRequest {
+  expectedVersion: number;
 }
 
 export interface AttachmentLinkResponse {
@@ -381,6 +393,8 @@ HTTP routes (all under /api, Cognito JWT bearer auth, JSON):
   POST /api/mailboxes/{mailboxId}/conversations/{conversationId}/reply   ReplyRequest   -> SendResponse
   POST /api/compose                                              ComposeRequest -> SendResponse
   POST /api/mailboxes/{mailboxId}/conversations/{conversationId}/status   StatusRequest  -> ConversationSummary
+  POST /api/mailboxes/{mailboxId}/conversations/{conversationId}/trash    TrashRequest   -> ConversationSummary (moves it to Trash)
+  POST /api/mailboxes/{mailboxId}/conversations/{conversationId}/restore  TrashRequest   -> ConversationSummary (back to the inbox)
   GET  /api/mailboxes/{mailboxId}/conversations/{conversationId}/messages?before=<cursor>  -> MessagePage (older messages)
   GET  /api/mailboxes/{mailboxId}/conversations/{conversationId}/messages/{messageId}      -> MessageView
   GET  /api/mailboxes/{mailboxId}/conversations/{conversationId}/messages/{messageId}/original -> AttachmentLinkResponse (download of the original email, message.eml; 403 on spam)
