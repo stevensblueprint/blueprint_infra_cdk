@@ -672,6 +672,10 @@ describe("trash", () => {
     const now = (await h.service.listConversations({ mailboxId: "hello" })).conversations[0]!;
     await h.service.trash(alice, "hello", c.id, { expectedVersion: now.version });
     h.clock.now = new Date(h.clock.now.getTime() + 31 * DAY);
+    // From here the clock stands still: the delivery, the event's read and the purge share one millisecond.
+    const frozen = h.clock.now;
+    Object.assign(h.service, { now: () => new Date(frozen) });
+    expect(await h.service.applySesEvent({ eventType: "Delivery", mail: { messageId: providerId } } as SesEventDetail)).toBe("updated");
     // The event reads the attempt (with its draft), then the whole purge runs before it writes.
     const read = h.store.getAttempt.bind(h.store);
     let raced = false;

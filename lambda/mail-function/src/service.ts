@@ -97,6 +97,14 @@ const LIST_READ_PAGE = 100;
 /** Days a conversation stays in Trash before `purgeTrash` deletes it. */
 export const TRASH_RETENTION_DAYS = 30;
 
+/**
+ * A send attempt's next `updatedAt`, always later than `previous`: writes conditional on the copy they
+ * read (`attemptPut` with `readAt`) must see any write in between, even one in the same millisecond.
+ */
+function laterThan(previous: string, now: Date): string {
+  return new Date(Math.max(now.getTime(), Date.parse(previous) + 1)).toISOString();
+}
+
 /** A write to a conversation the purge has started deleting (see `ConversationRecord.purgedAt`). */
 class ConversationGone extends Error {}
 
@@ -812,7 +820,7 @@ export class MailService {
     for (let tries = 0; attempt?.draft; tries++) {
       if (tries === 3) throw new Error("send attempt keeps changing during purge");
       const { draft: _purged, ...rest } = attempt;
-      const stripped = { ...rest, recipients: [], updatedAt: this.now().toISOString() };
+      const stripped = { ...rest, recipients: [], updatedAt: laterThan(attempt.updatedAt, this.now()) };
       if (await this.d.store.putAttemptIf(stripped, attempt.status, attempt.updatedAt)) break;
       attempt = await this.attemptOf(m);
     }
@@ -1506,7 +1514,7 @@ export class MailService {
     const changed = merged !== attempt.status || attempt.providerMessageId !== providerId;
     let current = attempt;
     if (changed) {
-      const updated: SendAttemptRecord = { ...attempt, status: merged, providerMessageId: providerId, updatedAt: this.now().toISOString() };
+      const updated: SendAttemptRecord = { ...attempt, status: merged, providerMessageId: providerId, updatedAt: laterThan(attempt.updatedAt, this.now()) };
       if (merged !== "unknown") delete updated.error;
       // The status change, its provider index row and its failure audit entry are one write, so a retry
       // after a failed write finds nothing half done.
