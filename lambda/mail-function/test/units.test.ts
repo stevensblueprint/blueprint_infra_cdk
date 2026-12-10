@@ -8,7 +8,7 @@ import { MAX_TRANSACT_OPS } from "../src/store.js";
 import { STARTER_TEMPLATES } from "../src/starter-templates.js";
 import { loadConfig, parseMailboxes } from "../src/config.js";
 import { senderName } from "../src/sender.js";
-import { buildMime, fromHeader, replyReferences, replySubject } from "../src/mime/build.js";
+import { buildMime, fromHeader, MAX_FROM_EMAIL_ADDRESS, replyReferences, replySubject, sesFromAddress } from "../src/mime/build.js";
 import { composeBody } from "../src/mime/compose.js";
 import { excerptOf, extractAttachment, listAttachments, messageIds, parseRaw, sanitizeEmailHtml } from "../src/mime/parse.js";
 import { tableIndexes } from "../src/local/dynamodb-local.js";
@@ -739,5 +739,31 @@ describe("fromHeader", () => {
 
   it("reads only the header block, and returns undefined without a From header", () => {
     expect(fromHeader(Buffer.from("Subject: x\r\n\r\nFrom: someone@example.org\r\n"))).toBeUndefined();
+  });
+
+  it("reads LF-only messages too, and stops at the blank line", () => {
+    expect(fromHeader(Buffer.from("From: Pat <pat@example.org>\nTo: x@example.org\n\nBody"))).toBe("Pat <pat@example.org>");
+    expect(fromHeader(Buffer.from("Subject: x\n\nFrom: someone@example.org\n"))).toBeUndefined();
+  });
+
+  it("unfolds a folded ASCII header by removing only the line break", async () => {
+    const name = "Alexandra Montgomery-Fitzwilliam Konstantinopoulou (Stevens Blueprint)";
+    expect(fromHeader(await build(name))).toBe(`"${name}" <hello@sitblueprint.com>`);
+  });
+});
+
+describe("sesFromAddress", () => {
+  const build = (name: string) =>
+    buildMime({ from: { address: "hello@sitblueprint.com", name }, to: [{ address: "pat@partner.example.org" }], cc: [], subject: "Hi", text: "Hi", references: [], attachments: [], messageId: "<a@sitblueprint.com>" });
+
+  it("passes the whole From header when SES accepts its length", async () => {
+    expect(sesFromAddress(await build("Rosa Diaz (Stevens Blueprint)"), "hello@sitblueprint.com")).toBe('"Rosa Diaz (Stevens Blueprint)" <hello@sitblueprint.com>');
+  });
+
+  it("falls back to the bare address when the encoded header is too long for SES, or missing", async () => {
+    const raw = await build(`${"漢".repeat(64)} (Stevens Blueprint)`);
+    expect(Buffer.byteLength(fromHeader(raw)!)).toBeGreaterThan(MAX_FROM_EMAIL_ADDRESS);
+    expect(sesFromAddress(raw, "hello@sitblueprint.com")).toBe("hello@sitblueprint.com");
+    expect(sesFromAddress(Buffer.from("Subject: x\r\n\r\nHi"), "hello@sitblueprint.com")).toBe("hello@sitblueprint.com");
   });
 });
