@@ -505,8 +505,9 @@ export class MailConstruct extends Construct {
     // ID and access tokens last an hour. The refresh token lasts 30 days,
     // as it does for the other Blueprint sites on this pool, so the pool's
     // required MFA code comes up about once a month per browser. Signing out
-    // revokes it (enableTokenRevocation); AdminUserGlobalSignOut ends every
-    // session a member has.
+    // revokes it (enableTokenRevocation), and AdminUserGlobalSignOut revokes
+    // every refresh token a member has; an ID token already issued still
+    // passes the API's JWT authorizer until it expires, within the hour.
     this.userPoolClient = new cognito.UserPoolClient(this, "MailSpaClient", {
       userPool: this.userPool,
       userPoolClientName: "blueprint-mail-spa",

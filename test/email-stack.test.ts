@@ -864,6 +864,13 @@ describe("Cognito", () => {
     expect(ratio).toBeLessThanOrEqual(4);
     const ico = Buffer.from(assets[1].Bytes, "base64");
     expect([...ico.subarray(0, 4)]).toEqual([0, 0, 1, 0]);
+    // Cognito takes colours as 8-digit RGBA hex, and refuses an asset over 1 MB or a style over 2 MB
+    const colours = JSON.stringify(settings).match(/"[A-Za-z]*[Cc]olor":"[^"]*"/g) ?? [];
+    expect(colours.length).toBeGreaterThan(20);
+    for (const c of colours) expect(c).toMatch(/:"[0-9A-Fa-f]{8}"$/);
+    const sizes = assets.map((a: { Bytes: string }) => Buffer.from(a.Bytes, "base64").length);
+    for (const size of sizes) expect(size).toBeLessThan(1024 * 1024);
+    expect(sizes.reduce((x: number, y: number) => x + y, 0)).toBeLessThan(2 * 1024 * 1024);
   });
 
   test("the api function gets the group name; the other handlers do not", () => {
