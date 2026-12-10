@@ -52,6 +52,19 @@ export function inlineDataImages(html: string): { html: string; images: { cid: s
   return { html: out, images };
 }
 
+/**
+ * The From header of a built message, unfolded, as in `"Rosa Diaz (Stevens Blueprint)" <hello@x.org>`.
+ * SES (API v2) replaces a raw message's From header with the request's `FromEmailAddress`, so the
+ * request must carry this whole value, display name included, or recipients see the bare address.
+ */
+export function fromHeader(raw: Buffer): string | undefined {
+  const end = raw.indexOf("\r\n\r\n");
+  const head = raw.subarray(0, end === -1 ? raw.length : end).toString("latin1").replace(/\r\n[ \t]+/g, " ");
+  const line = head.split("\r\n").find((l) => /^from:/i.test(l));
+  const value = line?.slice(5).trim();
+  return value || undefined;
+}
+
 export async function buildMime(m: OutgoingMime): Promise<Buffer> {
   const inline = m.html ? inlineDataImages(m.html) : undefined;
   const composer = new MailComposer({

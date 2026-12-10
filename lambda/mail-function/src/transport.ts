@@ -2,6 +2,7 @@ import { SESv2Client, SendEmailCommand } from "@aws-sdk/client-sesv2";
 import { NodeHttpHandler } from "@smithy/node-http-handler";
 
 export interface SendRawInput {
+  /** The message's From header value, display name included: SES puts this in the delivered From header. */
   from: string;
   /** Envelope recipients (To + Cc). */
   recipients: string[];

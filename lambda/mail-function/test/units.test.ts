@@ -8,7 +8,7 @@ import { MAX_TRANSACT_OPS } from "../src/store.js";
 import { STARTER_TEMPLATES } from "../src/starter-templates.js";
 import { loadConfig, parseMailboxes } from "../src/config.js";
 import { senderName } from "../src/sender.js";
-import { replyReferences, replySubject } from "../src/mime/build.js";
+import { buildMime, fromHeader, replyReferences, replySubject } from "../src/mime/build.js";
 import { composeBody } from "../src/mime/compose.js";
 import { excerptOf, extractAttachment, listAttachments, messageIds, parseRaw, sanitizeEmailHtml } from "../src/mime/parse.js";
 import { tableIndexes } from "../src/local/dynamodb-local.js";
@@ -717,5 +717,27 @@ describe("attachment filenames cut to their limit", () => {
     // The cut drops the whole character that would cross the limit.
     expect(safeFilename(`${"b".repeat(179)}📎`, 0)).toBe("b".repeat(179));
     expect(safeFilename(`${"b".repeat(178)}📎`, 0)).toBe(`${"b".repeat(178)}📎`);
+  });
+});
+
+describe("fromHeader", () => {
+  const build = (name: string) =>
+    buildMime({ from: { address: "hello@sitblueprint.com", name }, to: [{ address: "pat@partner.example.org" }], cc: [], subject: "Hi", text: "Hi", references: [], attachments: [], messageId: "<a@sitblueprint.com>" });
+
+  it("returns the built message's From header with its display name", async () => {
+    expect(fromHeader(await build("Rosa Diaz (Stevens Blueprint)"))).toBe('"Rosa Diaz (Stevens Blueprint)" <hello@sitblueprint.com>');
+  });
+
+  it("keeps a non-ASCII name encoded and unfolds a long header onto one line", async () => {
+    const long = "Zoë Ångström-Øyelaran de la Fontaine-Bérénger (Stevens Blueprint)";
+    const value = fromHeader(await build(long))!;
+    expect(value).not.toMatch(/[\r\n]/);
+    expect(value).toMatch(/^=\?UTF-8\?/i);
+    expect(value.endsWith("<hello@sitblueprint.com>")).toBe(true);
+    expect((await parseRaw(Buffer.from(`From: ${value}\r\nSubject: x\r\n\r\nbody`))).from).toEqual({ address: "hello@sitblueprint.com", name: long });
+  });
+
+  it("reads only the header block, and returns undefined without a From header", () => {
+    expect(fromHeader(Buffer.from("Subject: x\r\n\r\nFrom: someone@example.org\r\n"))).toBeUndefined();
   });
 });
