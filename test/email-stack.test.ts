@@ -885,7 +885,8 @@ describe("Cognito", () => {
     }
     const outside = svg.slice(0, motionStart) + svg.slice(motionEnd);
     expect(svg.slice(motionStart, motionEnd)).toContain("animation:");
-    expect(outside).not.toMatch(/animation\s*:/);
+    // the shorthand, animation-name, or a SMIL element would all run regardless of the setting
+    expect(outside).not.toMatch(/animation(?:-name)?\s*:|<animate/i);
     // The island hides where it would crowd the form, and on phones
     expect(svg).toContain("@media (max-width: 860px), (max-height: 742px){#place{display:none}}");
     // Cognito takes colours as 8-digit RGBA hex, and refuses an asset over 1 MB or a style over 2 MB
