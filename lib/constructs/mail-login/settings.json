@@ -78,7 +78,7 @@
     },
     "pageBackground": {
       "image": {
-        "enabled": false
+        "enabled": true
       },
       "lightMode": {
         "color": "0068ccff"
