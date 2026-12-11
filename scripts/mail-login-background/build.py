@@ -4,14 +4,14 @@ The island is a port of blueprint_mail/src/design/mascots/DuckScene.tsx (viewBox
 duck's 14 s walk/peck/hop loop is ported from mascots.css, with % transforms converted to user units
 (SVG transforms resolve against the view box, not the element). The root <svg> has no width, height
 or viewBox, so as a `background-size: cover` image it has no intrinsic size and simply fills the
-page; the island is then placed with CSS calc() under the centred form at any width (mail_login_background).
+page; the island is sized to the room left under the centred form (see the placement comment in build).
 Cognito's SVG validator rejects <image>, so the duck is a traced vector (duck.svgfrag, from vectorize_duck.py).
 Motion stops under prefers-reduced-motion.
 
 Usage: python3 scripts/mail-login-background/build.py [out.svg]
 (MAIL_WEB_DIR overrides where the blueprint_mail checkout is.)
 """
-import base64, os, re, sys
+import os, re, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 # The Blueprint Mail web app checkout (its mascots.css and duck art); a sibling of this repo by default
@@ -103,7 +103,7 @@ def port_keyframes(css, name):
     body = re.sub(r"\s+", " ", body).strip()
     return f"@keyframes {name}{{{body}}}"
 
-def build(grid=False, float_=False, still=False, island_pct=42, island_x=None):
+def build(grid=False, float_=False, still=False):
     css_src = open(f"{MAIL}/src/design/mascots/mascots.css").read()
     still_x = n(0.68 * DUCK_W)
     kf = "".join(port_keyframes(css_src, k) for k in ("bp-duck-walk", "bp-duck-face", "bp-duck-step", "bp-duck-shadow"))
@@ -118,17 +118,30 @@ def build(grid=False, float_=False, still=False, island_pct=42, island_x=None):
         "#step{animation:bp-duck-step 14s linear infinite}"
         "#shadow{animation:bp-duck-shadow 14s linear infinite}"
         + float_css + "}" + kf)
-    # Island placement: right of a START form (form box ends ~ 480px), centred in what is left.
-    # island_x/width use CSS geometry properties, which Chromium/WebKit/Gecko all support on <svg>.
-    # The <g> transform's % resolve against the root viewport (transform-box: view-box), i.e. the page.
-    ix = island_x or f"calc(480px + (100% - 480px - {island_pct}%) / 2)"
+    # Island placement, under the centred form card (about 402 x 430, so its bottom edge is 215px
+    # below the page's middle). The scene (440 x 200 units, the view box 0 12 440 200) stands on the
+    # page's bottom edge, centred and 16px up, so it is never cut off. Its scale comes from the window
+    # height: in each band it is (H/2 - 251) / 200 at the band's shortest height, which keeps at least
+    # 20px between the card and the top of the scene. Under 743px tall (or 861px wide) it hides; from
+    # 1100px tall it stands 80px under the card rather than on the bottom edge.
+    # Only transforms place it: Chromium and WebKit ignore CSS y/height on a nested <svg>. Percentages
+    # in a transform resolve against the page (transform-box: view-box).
+    size = lambda k: f"#size{{transform:translateY(-16px) scale({k}) translate(-220px,-212px)}}"
     style = (
-        f"#place{{transform:translateX({ix})}}"
+        "#place{transform:translate(50%,100%)}"
+        + size(0.6)
+        + "@media (min-height: 800px){" + size(0.74) + "}"
+        + "@media (min-height: 860px){" + size(0.89) + "}"
+        + "@media (min-height: 920px){" + size(1.04) + "}"
+        + "@media (min-height: 1000px){" + size(1.15) + "}"
+        # Tall windows: stay 80px under the card instead of drifting to the bottom edge
+        + "@media (min-height: 1100px){#place{transform:translate(50%,50%)}"
+        + "#size{transform:translateY(525px) scale(1.15) translate(-220px,-212px)}}"
         f"#walker{{transform:translateX({still_x}px)}}"
         f"#face{{transform-origin:{FACE_ORIGIN}}}"
         f"#step{{transform-origin:{STEP_ORIGIN}}}"
         f"#shadow{{transform-origin:{n(SH_CX)}px {n(SH_CY)}px}}"
-        "@media (max-width: 860px){#place{display:none}}"
+        "@media (max-width: 860px), (max-height: 742px){#place{display:none}}"
         + anim)
     grid_svg = ""
     if grid:
@@ -152,19 +165,11 @@ def build(grid=False, float_=False, still=False, island_pct=42, island_x=None):
     return ('<svg xmlns="http://www.w3.org/2000/svg">'
             f'<style>{style}</style>'
             '<rect width="100%" height="100%" fill="#0068cc"/>' + grid_svg +
-            f'<g id="place"><svg id="scene" width="{island_pct}%" height="100%" viewBox="0 12 440 200" '
-            'preserveAspectRatio="xMidYMid meet" overflow="visible">'
-            f'<g id="isle">{ground()}{duck}</g></svg></g></svg>')
+            f'<g id="place"><g id="size"><g id="isle">{ground()}{duck}</g></g></g></svg>')
 
 def mail_login_background():
-    """Mail's sign-in page: the form centred on the grid, the island under it, centred and 26% of the
-    page wide. The scene's own centre sits at 50% of the page height, so it drops by half the form card
-    (~215px), a gap, and half its own height (5.9vw). Hidden on short or narrow windows (and phones)."""
-    svg = build(grid=True, float_=True, island_pct=26, island_x="37%")
-    old = "#place{transform:translateX(37%)}"
-    assert old in svg
-    return svg.replace(old, "#place{transform:translate(37%, calc(240px + 5.9vw))}"
-                            "@media (max-height: 720px){#place{display:none}}")
+    """Mail's sign-in page: the grid, the island under the centred form, the walk and the float."""
+    return build(grid=True, float_=True)
 
 if __name__ == "__main__":
     # Writes lib/constructs/mail-login/background.svg (or the path given)

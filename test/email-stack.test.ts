@@ -869,8 +869,25 @@ describe("Cognito", () => {
     // Cognito's SVG validator refuses <image> and xlink; the walk stops for reduced motion
     const svg = Buffer.from(assets[2].Bytes, "base64").toString("utf8");
     expect(svg.startsWith('<svg xmlns="http://www.w3.org/2000/svg">')).toBe(true);
-    expect(svg).not.toMatch(/<image|xlink|<script|<foreignObject/);
-    expect(svg).toContain("@media (prefers-reduced-motion: no-preference){");
+    expect(svg).not.toMatch(/<image|xlink|<script|<foreignObject/i);
+    expect(svg.trimEnd().endsWith("</svg>")).toBe(true);
+    // Every animation sits inside the no-preference block, so reduced motion stops all of it
+    const motionStart = svg.indexOf("@media (prefers-reduced-motion: no-preference){");
+    expect(motionStart).toBeGreaterThan(0);
+    let depth = 0;
+    let motionEnd = motionStart;
+    for (let i = svg.indexOf("{", motionStart); i < svg.length; i++) {
+      if (svg[i] === "{") depth++;
+      if (svg[i] === "}" && --depth === 0) {
+        motionEnd = i + 1;
+        break;
+      }
+    }
+    const outside = svg.slice(0, motionStart) + svg.slice(motionEnd);
+    expect(svg.slice(motionStart, motionEnd)).toContain("animation:");
+    expect(outside).not.toMatch(/animation\s*:/);
+    // The island hides where it would crowd the form, and on phones
+    expect(svg).toContain("@media (max-width: 860px), (max-height: 742px){#place{display:none}}");
     // Cognito takes colours as 8-digit RGBA hex, and refuses an asset over 1 MB or a style over 2 MB
     const colours = JSON.stringify(settings).match(/"[A-Za-z]*[Cc]olor":"[^"]*"/g) ?? [];
     expect(colours.length).toBeGreaterThan(20);

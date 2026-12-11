@@ -16,3 +16,5 @@ cdk.out
 __pycache__/
 *.pyc
 *.pyo
+# Preview written by scripts/mail-login-background/vectorize_duck.py
+scripts/mail-login-background/duck.svg

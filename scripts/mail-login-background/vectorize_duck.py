@@ -18,12 +18,16 @@ K = int(sys.argv[1]) if len(sys.argv) > 1 else 14
 EPS = float(sys.argv[2]) if len(sys.argv) > 2 else 0.8
 SCALE = 4  # trace on a 4x upscale so polygon corners land between pixels
 
-img = cv2.imread(f"{MAIL}/src/assets/brand/duck-walk.webp", cv2.IMREAD_UNCHANGED)  # BGRA
+SRC = os.path.join(MAIL, "src", "assets", "brand", "duck-walk.webp")
+img = cv2.imread(SRC, cv2.IMREAD_UNCHANGED)  # BGRA
+if img is None:
+    sys.exit(f"Can't read {SRC}; set MAIL_WEB_DIR to the blueprint_mail checkout")
 h, w = img.shape[:2]
 alpha = img[:, :, 3]
 opaque = alpha > 127
 px = img[:, :, :3][opaque].astype(np.float32)
 crit = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 50, 0.5)
+cv2.setRNGSeed(1)  # same polygons on every run
 _, labels, centers = cv2.kmeans(px, K, None, crit, 6, cv2.KMEANS_PP_CENTERS)
 lab = np.full((h, w), -1, np.int32)
 lab[opaque] = labels.ravel()
