@@ -846,8 +846,9 @@ describe("Cognito", () => {
       ClientId: { Ref: logicalId(stack, stack.mail!.userPoolClient) },
       UseCognitoProvidedValues: false,
     });
-    // Mail's blue field behind a white form that carries the lockup; light mode only
-    expect(settings.components.pageBackground).toMatchObject({ image: { enabled: false }, lightMode: { color: "0068ccff" } });
+    // A white form carrying the lockup, centred on Mail's blue field and its animated background; light mode only
+    expect(settings.components.pageBackground).toMatchObject({ image: { enabled: true }, lightMode: { color: "0068ccff" } });
+    expect(settings.categories.form.location).toEqual({ horizontal: "CENTER", vertical: "CENTER" });
     expect(settings.components.form.logo).toMatchObject({ enabled: true, formInclusion: "IN" });
     expect(settings.components.primaryButton.lightMode.defaults.backgroundColor).toBe("0068ccff");
     expect(settings.categories.global.colorSchemeMode).toBe("LIGHT");
@@ -855,6 +856,7 @@ describe("Cognito", () => {
     expect(assets.map((a: { Category: string; ColorMode: string; Extension: string }) => [a.Category, a.ColorMode, a.Extension])).toEqual([
       ["FORM_LOGO", "LIGHT", "PNG"],
       ["FAVICON_ICO", "LIGHT", "ICO"],
+      ["PAGE_BACKGROUND", "LIGHT", "SVG"],
     ]);
     const png = Buffer.from(assets[0].Bytes, "base64");
     expect(png.subarray(1, 4).toString("latin1")).toBe("PNG");
@@ -864,6 +866,11 @@ describe("Cognito", () => {
     expect(ratio).toBeLessThanOrEqual(4);
     const ico = Buffer.from(assets[1].Bytes, "base64");
     expect([...ico.subarray(0, 4)]).toEqual([0, 0, 1, 0]);
+    // Cognito's SVG validator refuses <image> and xlink; the walk stops for reduced motion
+    const svg = Buffer.from(assets[2].Bytes, "base64").toString("utf8");
+    expect(svg.startsWith('<svg xmlns="http://www.w3.org/2000/svg">')).toBe(true);
+    expect(svg).not.toMatch(/<image|xlink|<script|<foreignObject/);
+    expect(svg).toContain("@media (prefers-reduced-motion: no-preference){");
     // Cognito takes colours as 8-digit RGBA hex, and refuses an asset over 1 MB or a style over 2 MB
     const colours = JSON.stringify(settings).match(/"[A-Za-z]*[Cc]olor":"[^"]*"/g) ?? [];
     expect(colours.length).toBeGreaterThan(20);

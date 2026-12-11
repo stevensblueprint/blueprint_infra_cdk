@@ -534,9 +534,11 @@ export class MailConstruct extends Construct {
     (this.userPoolClient.node.defaultChild as cognito.CfnUserPoolClient).explicitAuthFlows = [
       "ALLOW_REFRESH_TOKEN_AUTH",
     ];
-    // Managed login (version 2) style for this client only: Mail's blue
-    // field behind a white form with the "blueprint | Mail" lockup, Mail's
-    // colours, and its favicon. The other sites' clients keep their own
+    // Managed login (version 2) style for this client only: a white form
+    // with the "blueprint | Mail" lockup, centred on Mail's blue field with a
+    // faint drafting grid and the duck walking its island under the form
+    // (background.svg, built by scripts/mail-login-background/build.py),
+    // Mail's colours, and its favicon. The other sites' clients keep their own
     // styles. settings.json is Cognito's full settings document (from
     // DescribeManagedLoginBrandingByClient with merged resources), edited.
     new cognito.CfnManagedLoginBranding(this, "MailManagedLoginBranding", {
@@ -547,6 +549,7 @@ export class MailConstruct extends Construct {
       assets: [
         { category: "FORM_LOGO", colorMode: "LIGHT", extension: "PNG", bytes: loginAsset("lockup.png") },
         { category: "FAVICON_ICO", colorMode: "LIGHT", extension: "ICO", bytes: loginAsset("favicon.ico") },
+        { category: "PAGE_BACKGROUND", colorMode: "LIGHT", extension: "SVG", bytes: loginAsset("background.svg") },
       ],
     });
 
